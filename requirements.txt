@@ -1,0 +1,4 @@
+# Local requirements: only Modal is needed on your machine — all pipeline
+# dependencies (COLMAP, OpenMVS, ffmpeg, OpenCV, Open3D, trimesh) live in the
+# Modal container image defined in pipeline_modal.py.
+modal>=1.0

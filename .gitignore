@@ -1,0 +1,11 @@
+# job outputs + local worker runs (heavy; volume/local disk is their home)
+outputs/
+jobs/
+# local experiments (TripoSR venv etc.) — separate track, not part of this pipeline
+work/
+# local tooling state
+.claude/
+__pycache__/
+*.pyc
+.DS_Store
+.venv/

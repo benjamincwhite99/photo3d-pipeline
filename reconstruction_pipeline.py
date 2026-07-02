@@ -1,0 +1,1339 @@
+"""
+Photo/video -> 3D reconstruction pipeline core.
+
+Implements the stage graph from photo-video-to-3d-pipeline-design.md (sections 2/5),
+run sequentially in one process: the spec's lanes serialize anyway on a single GPU
+(section 4), and stage boundaries are preserved 1:1 so each function can become a
+separate worker later.
+
+Stack per section 18, with the spec's own permissive substitutions (section 2 stage 20,
+section 3 path 2) where noted:
+  COLMAP (SIFT-GPU + sequential/exhaustive matching + incremental mapper)
+  -> COLMAP PatchMatch + stereo_fusion (dense; spec allows COLMAP or OpenMVS here)
+  -> Open3D screened Poisson + density trim (spec default meshing path)
+  -> trimesh cleanup / artifact removal / hole fill / Taubin smooth / decimation
+  -> OpenMVS TextureMesh (MRF texturing; vertex-color fallback if unavailable)
+  -> GLB preview + OBJ/STL/PLY exports + section 11 quality report.
+
+Artifact layout is exactly section 12. Error codes are section 15.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import time
+import traceback
+import zipfile
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".tif", ".tiff", ".webp", ".bmp"}
+
+# Section 4 "Quality modes". dense_max maps the spec's MVS resolution levels onto
+# COLMAP PatchMatch max_image_size.
+TIERS = {
+    "preview": dict(work_res=1600, max_frames=100, dense_max=1000, poisson_depth=9,
+                    export_tris=300_000, preview_tris=100_000, atlas=2048),
+    "full": dict(work_res=1920, max_frames=200, dense_max=1600, poisson_depth=10,
+                 export_tris=500_000, preview_tris=150_000, atlas=4096),
+}
+
+# Section 5 progress contributions (mask/splat stages not implemented in MVP).
+PROGRESS = {
+    "ValidateInput": 2, "ExtractVideoFrames": 4, "ScoreImages": 3, "SelectBestFrames": 3,
+    "NormalizeImages": 2, "RunSfM": 15, "RunBundleAdjustment": 4, "GenerateSparseCloud": 2,
+    "RunDenseReconstruction": 18, "GenerateMasks": 4, "FuseDepthMaps": 6, "GenerateMesh": 8, "CleanMesh": 3,
+    "RemoveArtifacts": 3, "FillHoles": 2, "DecimateMesh": 3, "GenerateTextures": 10,
+    "GenerateTextureAtlas": 4, "GeneratePreviewGLB": 3, "RenderTurntable": 1,
+    "GenerateExports": 3, "PackageResults": 1, "GenerateQualityReport": 1,
+}
+
+USER_LABELS = {
+    "ValidateInput": "Checking your upload", "ExtractVideoFrames": "Analyzing video",
+    "ScoreImages": "Analyzing video", "SelectBestFrames": "Analyzing video",
+    "NormalizeImages": "Analyzing video", "RunSfM": "Solving camera positions",
+    "RunBundleAdjustment": "Solving camera positions", "GenerateSparseCloud": "Solving camera positions",
+    "RunDenseReconstruction": "Building geometry", "GenerateMasks": "Isolating the object",
+    "FuseDepthMaps": "Building geometry",
+    "GenerateMesh": "Building geometry", "CleanMesh": "Building geometry",
+    "RemoveArtifacts": "Building geometry", "FillHoles": "Building geometry",
+    "DecimateMesh": "Building geometry", "GenerateTextures": "Painting textures",
+    "GenerateTextureAtlas": "Painting textures", "GeneratePreviewGLB": "Packaging files",
+    "RenderTurntable": "Packaging files",
+    "GenerateExports": "Packaging files", "PackageResults": "Packaging files",
+    "GenerateQualityReport": "Packaging files",
+}
+
+
+class StageError(Exception):
+    """Section 15 error: code + capture-language user message."""
+
+    def __init__(self, code, user_message, dev="", transient=False):
+        super().__init__(f"{code}: {user_message}")
+        self.code = code
+        self.user_message = user_message
+        self.dev = dev
+        self.transient = transient
+
+
+class Ctx:
+    def __init__(self, job_dir: Path, params: dict):
+        self.job_dir = Path(job_dir)
+        self.params = params
+        self.tier = dict(TIERS[params.get("tier", "preview")])
+        self.input_type = None          # "video" | "photos"
+        self.video_path = None
+        self.metrics = {}               # stage -> metrics dict
+        self.timings = {}               # stage -> seconds
+        self.stage_status = {}          # stage -> succeeded|failed|skipped|cached
+        self.warnings = []              # user-facing warning strings
+        self.errors = []                # {stage, code, user_message, dev}
+        self.texture_mode = None        # "mrf" | "vertex" | None
+
+    def d(self, *parts) -> Path:
+        p = self.job_dir.joinpath(*parts)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def warn(self, msg):
+        if msg not in self.warnings:
+            self.warnings.append(msg)
+            print(f"    warning: {msg}")
+
+
+def jwrite(path: Path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2, default=str))
+
+
+def sh(ctx: Ctx, stage: str, cmd: str, cwd=None):
+    """Run a subprocess, streaming output to logs/{stage}.log (section 4 log discipline)."""
+    log = ctx.d("logs") / f"{stage}.log"
+    with open(log, "a") as lf:
+        lf.write(f"\n$ {cmd}\n")
+        lf.flush()
+        p = subprocess.run(cmd, shell=True, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT)
+    if p.returncode != 0:
+        tail = "".join(open(log, errors="replace").readlines()[-30:])
+        raise RuntimeError(f"command failed (rc={p.returncode}): {cmd}\n--- log tail ---\n{tail}")
+
+
+def _load_image_bgr(path: Path):
+    import cv2
+    img = cv2.imread(str(path))
+    if img is None:
+        raise ValueError(f"unreadable image: {path}")
+    return img
+
+
+# --------------------------------------------------------------------------- #
+# Phase A — Intake (section 2, stages 1-11)
+# --------------------------------------------------------------------------- #
+
+def validate_input(ctx: Ctx):
+    raw = ctx.d("raw")
+    files = [f for f in raw.rglob("*") if f.is_file() and not f.name.endswith(".json")]
+    if not files:
+        raise StageError("E101", "We couldn't read your upload — no input file found.")
+
+    # Expand a photo ZIP in place.
+    zips = [f for f in files if f.suffix.lower() == ".zip"]
+    if zips:
+        with zipfile.ZipFile(zips[0]) as z:
+            z.extractall(raw / "photos")
+        files = [f for f in raw.rglob("*") if f.is_file() and f.suffix.lower() != ".zip"]
+
+    videos = [f for f in files if f.suffix.lower() in VIDEO_EXTS]
+    photos = sorted(f for f in files if f.suffix.lower() in PHOTO_EXTS
+                    and not f.name.startswith("._"))
+
+    if videos:
+        ctx.input_type, ctx.video_path = "video", videos[0]
+        probe = subprocess.run(
+            f'ffprobe -v error -print_format json -show_format -show_streams "{videos[0]}"',
+            shell=True, capture_output=True, text=True)
+        if probe.returncode != 0:
+            raise StageError("E101", "We couldn't read your upload — please use MP4 (H.264/HEVC) "
+                             "or JPG/HEIC/PNG.", dev=probe.stderr[-2000:])
+        meta = json.loads(probe.stdout)
+        duration = float(meta["format"].get("duration", 0))
+        vstreams = [s for s in meta["streams"] if s.get("codec_type") == "video"]
+        if not vstreams:
+            raise StageError("E101", "That file doesn't contain a video stream.")
+        if duration < 10:
+            raise StageError("E102", "Please upload at least 20 photos or a 20+ second video "
+                             "circling the subject.", dev=f"duration={duration:.1f}s")
+        if duration > 600:
+            raise StageError("E101", "That video is too long (max 10 minutes). Trim it to the "
+                             "20-90 seconds where you circle the subject.")
+        info = {"input_type": "video", "video": str(videos[0]), "duration_s": duration,
+                "codec": vstreams[0].get("codec_name"),
+                "resolution": [vstreams[0].get("width"), vstreams[0].get("height")]}
+    elif photos:
+        if len(photos) < 12:  # section 7 hard floor
+            raise StageError("E102", "Please upload at least 20 photos or a 20+ second video "
+                             "circling the subject.", dev=f"count={len(photos)}")
+        if len(photos) > 500:
+            raise StageError("E101", "Too many photos (max 500). 60-120 well-spaced shots work best.")
+        ctx.input_type = "photos"
+        info = {"input_type": "photos", "count": len(photos), "photos": [str(p) for p in photos]}
+    else:
+        raise StageError("E101", "We couldn't read your upload — please use MP4 (H.264/HEVC) "
+                         "or JPG/HEIC/PNG photos (optionally zipped).")
+
+    jwrite(ctx.job_dir / "metadata" / "validation.json", info)
+    return {"outputs": ["metadata/validation.json"], **{k: v for k, v in info.items() if k != "photos"}}
+
+
+def extract_video_frames(ctx: Ctx):
+    frames = ctx.d("frames")
+    duration = ctx.metrics["ValidateInput"]["duration_s"]
+    # Section 6: 200-500 candidates at 3-5 fps adaptive.
+    fps = float(np.clip(300.0 / duration, 1.0, 6.0))
+    try:
+        sh(ctx, "ExtractVideoFrames",
+           f'ffmpeg -y -i "{ctx.video_path}" -vf fps={fps:.3f} -qscale:v 2 "{frames}/f_%06d.jpg"')
+    except RuntimeError as e:
+        raise StageError("E101", "We had trouble reading your video. Try re-recording or "
+                         "exporting at standard settings.", dev=str(e)[-2000:], transient=True)
+    n = len(list(frames.glob("f_*.jpg")))
+    if n < 20:
+        raise StageError("E102", "The video was too short or unreadable — we couldn't extract "
+                         "enough frames.", dev=f"extracted={n}")
+    jwrite(ctx.job_dir / "metadata" / "frames_index.json",
+           {"fps": fps, "candidates": n, "duration_s": duration})
+    # ponytail: pass-2 local-best-frame re-decode (section 6) not implemented; add when
+    # video texture sharpness measurably lags photo sets.
+    return {"outputs": ["frames/"], "candidates": n, "fps": fps}
+
+
+def _ingest_photos_as_frames(ctx: Ctx):
+    """Copy/convert raw photos into frames/ as JPEG so downstream is input-agnostic."""
+    from PIL import Image, ImageOps
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    frames = ctx.d("frames")
+    photos = [Path(p) for p in json.loads((ctx.job_dir / "metadata" / "validation.json").read_text())["photos"]]
+    kept = 0
+    for i, p in enumerate(sorted(photos)):
+        try:
+            img = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+            img.save(frames / f"p_{i:06d}.jpg", quality=97)
+            kept += 1
+        except Exception:
+            ctx.warn(f"Skipped one unreadable photo ({p.name}).")
+    if kept < 12:
+        raise StageError("E101", "Most photos couldn't be read. Please re-export as JPG or HEIC.")
+    return kept
+
+
+def score_images(ctx: Ctx):
+    import cv2
+    import imagehash
+    from PIL import Image
+
+    frames = ctx.d("frames")
+    if ctx.input_type == "photos" and not list(frames.glob("*.jpg")):
+        _ingest_photos_as_frames(ctx)
+
+    scores = {}
+    for f in sorted(frames.glob("*.jpg")):
+        img = _load_image_bgr(f)
+        h, w = img.shape[:2]
+        scale = 1280.0 / max(h, w)
+        if scale < 1:
+            img = cv2.resize(img, (int(w * scale), int(h * scale)))
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0)
+        gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1)
+        scores[f.name] = {
+            "sharpness": float(cv2.Laplacian(gray, cv2.CV_64F).var()),
+            "tenengrad": float((gx ** 2 + gy ** 2).mean()),
+            "mean_lum": float(gray.mean()),
+            "clip_hi": float((gray > 250).mean()),
+            "clip_lo": float((gray < 5).mean()),
+            "phash": str(imagehash.phash(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))),
+            "keypoints": len(cv2.ORB_create(2000).detect(gray)),
+        }
+    jwrite(ctx.job_dir / "metadata" / "frame_scores.json", scores)
+    sharp = [s["sharpness"] for s in scores.values()]
+    kp = [s["keypoints"] for s in scores.values()]
+    return {"outputs": ["metadata/frame_scores.json"], "n_scored": len(scores),
+            "median_sharpness": float(np.median(sharp)) if sharp else 0,
+            "median_keypoints": float(np.median(kp)) if kp else 0}
+
+
+def select_best_frames(ctx: Ctx):
+    """Quality gate #1 (section 11): sharpness floor, dedup, cap. E201/E202."""
+    import imagehash
+
+    scores = json.loads((ctx.job_dir / "metadata" / "frame_scores.json").read_text())
+    names = sorted(scores)
+    sharp = np.array([scores[n]["sharpness"] for n in names])
+    # Section 6: relative percentile floor with an absolute floor.
+    floor = max(25.0, float(np.percentile(sharp, 35)))
+    ok = [n for n in names if scores[n]["sharpness"] >= floor and scores[n]["clip_hi"] < 0.10]
+    blur_reject_pct = 1.0 - len(ok) / max(len(names), 1)
+    if blur_reject_pct > 0.70:
+        raise StageError("E201", "Your video was too blurry to use. Move slower and keep the "
+                         "subject in focus.", dev=f"blur_reject={blur_reject_pct:.0%}, floor={floor:.0f}")
+
+    # pHash dedup, Hamming < 6 (section 6).
+    kept, hashes = [], []
+    for n in ok:
+        h = imagehash.hex_to_hash(scores[n]["phash"])
+        if all(h - h2 >= 6 for h2 in hashes):
+            kept.append(n)
+            hashes.append(h)
+
+    # Cap with uniform temporal thinning.
+    cap = ctx.tier["max_frames"]
+    if len(kept) > cap:
+        idx = np.linspace(0, len(kept) - 1, cap).round().astype(int)
+        kept = [kept[i] for i in sorted(set(idx))]
+
+    min_keep = 20 if ctx.input_type == "video" else 12
+    if len(kept) < min_keep:
+        raise StageError("E202", "Not enough distinct viewpoints. Walk around the subject "
+                         "while filming, keeping it centered.",
+                         dev=f"kept={len(kept)} after dedup, min={min_keep}")
+    if len(kept) < 40:
+        ctx.warn("Few usable frames — the model may be incomplete. 60+ sharp, distinct "
+                 "viewpoints work best.")
+    # ponytail: optical-flow motion analysis (E203 pure-rotation, min-baseline) not
+    # implemented; SfM registration gate (E302) catches those captures one stage later.
+
+    originals = ctx.d("selected_frames", "originals")
+    for n in kept:
+        shutil.copy2(ctx.job_dir / "frames" / n, originals / n)
+    jwrite(ctx.job_dir / "metadata" / "selection_report.json",
+           {"kept": len(kept), "candidates": len(names), "sharpness_floor": floor,
+            "blur_reject_pct": blur_reject_pct, "frames": kept})
+    return {"outputs": ["selected_frames/originals/", "metadata/selection_report.json"],
+            "kept": len(kept), "blur_reject_pct": blur_reject_pct}
+
+
+def normalize_images(ctx: Ctx):
+    from PIL import Image
+
+    originals = ctx.job_dir / "selected_frames" / "originals"
+    norm = ctx.d("selected_frames", "normalized")
+    res = ctx.tier["work_res"]
+    for f in sorted(originals.glob("*.jpg")):
+        img = Image.open(f)
+        scale = res / max(img.size)
+        if scale < 1:
+            img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
+        img.save(norm / f.name, quality=95)
+
+    # Best-effort EXIF intrinsics prior (section 2 stage 11).
+    prior = {}
+    try:
+        if ctx.input_type == "photos":
+            src = json.loads((ctx.job_dir / "metadata" / "validation.json").read_text())["photos"][0]
+            exif = Image.open(src).getexif()
+            prior = {"focal_length_mm": float(exif.get(37386) or 0) or None,
+                     "camera_model": str(exif.get(272) or "") or None}
+    except Exception:
+        pass
+    jwrite(ctx.job_dir / "metadata" / "cameras_prior.json", prior)
+    return {"outputs": ["selected_frames/normalized/", "metadata/cameras_prior.json"],
+            "n_normalized": len(list(norm.glob("*.jpg")))}
+
+
+# --------------------------------------------------------------------------- #
+# Phase B — Sparse reconstruction (section 2, stages 14-19)
+# --------------------------------------------------------------------------- #
+
+def _count_registered(model_dir: Path, ctx: Ctx) -> tuple:
+    """Convert a COLMAP model to TXT and count registered images / 3D points."""
+    txt = model_dir.parent / f"{model_dir.name}_txt"
+    txt.mkdir(exist_ok=True)
+    sh(ctx, "RunSfM", f'colmap model_converter --input_path "{model_dir}" '
+                      f'--output_path "{txt}" --output_type TXT')
+    img_lines = [l for l in (txt / "images.txt").read_text().splitlines()
+                 if l.strip() and not l.startswith("#")]
+    pts = [l for l in (txt / "points3D.txt").read_text().splitlines()
+           if l.strip() and not l.startswith("#")]
+    return len(img_lines) // 2, len(pts)
+
+
+def run_sfm(ctx: Ctx):
+    sfm = ctx.d("sfm")
+    norm = ctx.job_dir / "selected_frames" / "normalized"
+    n_images = len(list(norm.glob("*.jpg")))
+    db = sfm / "database.db"
+    single_cam = 1 if ctx.input_type == "video" else 0
+
+    # No Sift*.max_image_size/use_gpu flags: frames are pre-resized to work_res and
+    # GPU is COLMAP's default; the flag names also changed across COLMAP 3.12.
+    sh(ctx, "RunSfM",
+       f'colmap feature_extractor --database_path "{db}" --image_path "{norm}" '
+       f'--ImageReader.camera_model OPENCV --ImageReader.single_camera {single_cam}')
+
+    if ctx.input_type == "video":
+        # ponytail: vocab-tree loop closure skipped (needs a downloaded tree); sequential
+        # overlap 10 is the spec's base matcher for video.
+        sh(ctx, "RunSfM", f'colmap sequential_matcher --database_path "{db}" '
+                          f'--SequentialMatching.overlap 10')
+    else:
+        sh(ctx, "RunSfM", f'colmap exhaustive_matcher --database_path "{db}"')
+
+    sparse = sfm / "sparse"
+    sparse.mkdir(exist_ok=True)
+    # Spec's GLOMAP-with-incremental-fallback: GLOMAP isn't in the image, so the
+    # sanctioned fallback (colmap incremental mapper) is the MVP path.
+    sh(ctx, "RunSfM", f'colmap mapper --database_path "{db}" --image_path "{norm}" '
+                      f'--output_path "{sparse}"')
+
+    models = [d for d in sparse.iterdir() if d.is_dir() and not d.name.endswith("_txt")]
+    if not models:
+        raise StageError("E301", "We couldn't connect your photos into one scene. Ensure each "
+                         "shot overlaps the previous by ~60%.", dev="mapper produced no model")
+    counts = {m: _count_registered(m, ctx) for m in models}
+    best = max(counts, key=lambda m: counts[m][0])
+    if best.name != "0":
+        shutil.rmtree(sparse / "0", ignore_errors=True)
+        shutil.copytree(best, sparse / "0")
+    registered, n_points = counts[best]
+    rate = registered / max(n_images, 1)
+    if len(models) > 1:
+        ctx.warn("Your capture split into disconnected pieces; we reconstructed the largest one.")
+    if rate < 0.40:
+        raise StageError("E302", "We couldn't determine camera positions for most of your "
+                         "images. Move *around* the subject (don't just pan) with plenty of "
+                         "overlap between shots.",
+                         dev=f"registered {registered}/{n_images} ({rate:.0%})")
+    if rate < 0.70:
+        ctx.warn("Some images couldn't be matched into the scene; parts of the object may be "
+                 "missing or soft.")
+    return {"outputs": ["sfm/"], "registration_rate": rate, "registered": registered,
+            "n_images": n_images, "n_models": len(models), "sparse_points": n_points}
+
+
+def run_bundle_adjustment(ctx: Ctx):
+    model = ctx.job_dir / "sfm" / "sparse" / "0"
+    sh(ctx, "RunBundleAdjustment",
+       f'colmap bundle_adjuster --input_path "{model}" --output_path "{model}"')
+    out = subprocess.run(f'colmap model_analyzer --path "{model}"',
+                         shell=True, capture_output=True, text=True)
+    text = out.stdout + out.stderr
+    m = re.search(r"reprojection error[:\s]+([\d.]+)", text, re.I)
+    err = float(m.group(1)) if m else None
+    (ctx.d("logs") / "RunBundleAdjustment.log").open("a").write(text)
+    if err is not None and err > 4.0:
+        raise StageError("E303", "Camera alignment wasn't precise enough for a quality model.",
+                         dev=f"mean reprojection error {err:.2f}px")
+    if err is not None and err > 1.5:
+        ctx.warn("Camera alignment is imprecise; the model may look soft in places.")
+    jwrite(ctx.job_dir / "metadata" / "ba_report.json", {"mean_reprojection_error_px": err})
+    return {"outputs": ["sfm/sparse/0/", "metadata/ba_report.json"],
+            "mean_reprojection_error_px": err}
+
+
+def generate_sparse_cloud(ctx: Ctx):
+    """Quality gate #2 (section 11): sparse density is the definitive capture verdict."""
+    model = ctx.job_dir / "sfm" / "sparse" / "0"
+    out = ctx.d("sparse") / "sparse.ply"
+    sh(ctx, "GenerateSparseCloud",
+       f'colmap model_converter --input_path "{model}" --output_path "{out}" --output_type PLY')
+    n_points = ctx.metrics["RunSfM"]["sparse_points"]
+    if n_points < 1000:
+        raise StageError("E304", "The subject didn't have enough surface detail to reconstruct. "
+                         "Matte, textured objects scan best; avoid glass, mirrors, and plain "
+                         "surfaces.", dev=f"sparse points={n_points}")
+    if n_points < 10_000:
+        ctx.warn("Low surface detail — geometry may be rough.")
+    jwrite(ctx.job_dir / "metadata" / "sparse_stats.json", {"points": n_points})
+    return {"outputs": ["sparse/sparse.ply", "metadata/sparse_stats.json"], "points": n_points}
+
+
+# --------------------------------------------------------------------------- #
+# Phase C — Dense reconstruction (section 2, stages 20-22)
+# --------------------------------------------------------------------------- #
+
+def run_dense_reconstruction(ctx: Ctx):
+    ws = ctx.d("dense") / "workspace"
+    norm = ctx.job_dir / "selected_frames" / "normalized"
+    model = ctx.job_dir / "sfm" / "sparse" / "0"
+    try:
+        sh(ctx, "RunDenseReconstruction",
+           f'colmap image_undistorter --image_path "{norm}" --input_path "{model}" '
+           f'--output_path "{ws}" --output_type COLMAP --max_image_size {ctx.tier["work_res"]}')
+        sh(ctx, "RunDenseReconstruction",
+           f'colmap patch_match_stereo --workspace_path "{ws}" --workspace_format COLMAP '
+           f'--PatchMatchStereo.geom_consistency true '
+           f'--PatchMatchStereo.max_image_size {ctx.tier["dense_max"]}')
+    except RuntimeError as e:
+        # E901 ladder: retried once by the runner at halved resolution (section 14).
+        raise StageError("E401", "We couldn't build detailed geometry from these images.",
+                         dev=str(e)[-2000:], transient=True)
+    n_depth = len(list((ws / "stereo" / "depth_maps").glob("*.bin")))
+    if n_depth < 0.5 * ctx.metrics["RunSfM"]["registered"]:
+        raise StageError("E401", "We couldn't build detailed geometry from these images.",
+                         dev=f"valid depth maps: {n_depth}")
+    return {"outputs": ["dense/workspace/stereo/"], "depth_maps": n_depth}
+
+
+def fuse_depth_maps(ctx: Ctx):
+    ws = ctx.job_dir / "dense" / "workspace"
+    fused = ctx.job_dir / "dense" / "fused.ply"
+    try:
+        sh(ctx, "FuseDepthMaps",
+           f'colmap stereo_fusion --workspace_path "{ws}" --workspace_format COLMAP '
+           f'--input_type geometric --output_path "{fused}"')
+    except RuntimeError as e:
+        raise StageError("E402", "We couldn't fuse the depth data into a 3D model.",
+                         dev=str(e)[-2000:], transient=True)
+    import open3d as o3d
+    pcd = o3d.io.read_point_cloud(str(fused))
+    n = len(pcd.points)
+    jwrite(ctx.job_dir / "dense" / "fusion_stats.json", {"points": n})
+    if n < 15_000:
+        raise StageError("E402", "This capture didn't have enough detail for a full 3D model.",
+                         dev=f"fused points={n}")
+    if n < 100_000:
+        ctx.warn("This capture produced a preview-quality model. More sharp, overlapping "
+                 "views will improve it.")
+    return {"outputs": ["dense/fused.ply", "dense/fusion_stats.json"], "points": n}
+
+
+def generate_masks(ctx: Ctx):
+    """Per-frame object masks (section 2 stage 12; rembg per the spec's MVP choice).
+
+    ponytail: runs on the *undistorted* dense-workspace images (after
+    RunDenseReconstruction) instead of the spec's post-NormalizeImages slot — the
+    undistorted frames share the PINHOLE model the carve projects with, so masks
+    align exactly with no mask-undistortion step.
+    """
+    from PIL import Image
+    from rembg import new_session, remove
+
+    ws_images = ctx.job_dir / "dense" / "workspace" / "images"
+    masks = ctx.d("masks")
+    session = new_session("u2net")
+    areas = {}
+    for f in sorted(ws_images.glob("*.jpg")):
+        m = remove(Image.open(f), session=session, only_mask=True)
+        m.save(masks / f"{f.stem}.png")
+        areas[f.stem] = float(np.asarray(m).mean() / 255.0)
+    med = float(np.median(list(areas.values()))) if areas else 0.0
+    usable = 0.02 < med < 0.95  # spec's subject-not-found bounds
+    if not usable:
+        ctx.warn("We couldn't clearly separate the object from the background; results "
+                 "may include background geometry.")
+    jwrite(masks / "mask_stats.json", {"median_area": med, "usable": usable, "areas": areas})
+    return {"outputs": ["masks/"], "n_masks": len(areas), "median_area": med,
+            "usable": usable}
+
+
+# --------------------------------------------------------------------------- #
+# Phase D — Meshing (section 2 stages 23-29, section 8)
+# --------------------------------------------------------------------------- #
+
+def _mask_carve(ctx: Ctx, pcd):
+    """Section 8 mask-visibility carving, applied at the cheapest point: drop fused
+    points that fall outside the object mask in most views that see them."""
+    import pycolmap
+    from PIL import Image
+
+    if not ctx.metrics.get("GenerateMasks", {}).get("usable"):
+        return pcd, None
+    rec = pycolmap.Reconstruction(str(ctx.job_dir / "dense" / "workspace" / "sparse"))
+    pts = np.asarray(pcd.points)
+    seen = np.zeros(len(pts))
+    inside = np.zeros(len(pts))
+    import cv2
+    for img in rec.images.values():
+        mpath = ctx.job_dir / "masks" / (Path(img.name).stem + ".png")
+        if not mpath.exists():
+            continue
+        mask = np.asarray(Image.open(mpath).convert("L")) > 127
+        h, w = mask.shape
+        # Dilate ~2% of frame width: forgives per-frame mask errors on thin parts
+        # (tails, perches) so real surface isn't carved away.
+        k = max(9, (max(h, w) // 50) | 1)
+        mask = cv2.dilate(mask.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+        cfw = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
+        M = cfw.matrix()  # 3x4 world->cam
+        Xc = pts @ M[:, :3].T + M[:, 3]
+        z = Xc[:, 2]
+        K = rec.cameras[img.camera_id].calibration_matrix()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = K[0, 0] * Xc[:, 0] / z + K[0, 2]
+            v = K[1, 1] * Xc[:, 1] / z + K[1, 2]
+        inb = (z > 1e-6) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        idx = np.where(inb)[0]
+        seen[idx] += 1
+        inside[idx] += mask[v[idx].astype(int), u[idx].astype(int)]
+    keep = (seen >= 3) & (inside >= 0.5 * np.maximum(seen, 1))
+    frac = float(keep.mean())
+    if frac < 0.05:  # over-carve guard (section 5 RemoveArtifacts guard, same idea)
+        ctx.warn("Background removal was skipped to avoid deleting the subject.")
+        return pcd, None
+    return pcd.select_by_index(np.where(keep)[0]), frac
+
+
+def generate_mesh(ctx: Ctx):
+    import open3d as o3d
+    pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
+    carve_frac = None
+    try:
+        pcd, carve_frac = _mask_carve(ctx, pcd)
+    except Exception as e:
+        ctx.warn("Object isolation failed; the model may include background geometry.")
+        (ctx.d("logs") / "GenerateMesh.log").open("a").write(f"\nmask carve failed: {e}\n")
+    if carve_frac:
+        # Strays kept by the dilated-mask vote inflate the bounding cube, and
+        # Poisson resolution is relative to it — de-stray to keep the octree tight.
+        pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+        q = np.asarray(pcd.points)
+        lo = np.quantile(q, 0.005, axis=0)
+        hi = np.quantile(q, 0.995, axis=0)
+        pad = 0.15 * (hi - lo)
+        pcd = pcd.crop(o3d.geometry.AxisAlignedBoundingBox(lo - pad, hi + pad))
+    if not pcd.has_normals():
+        pcd.estimate_normals()
+    depth = ctx.tier["poisson_depth"]
+    if len(pcd.points) > 15_000_000:  # section 8 RAM guard
+        depth -= 1
+    mesh, dens = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=depth)
+    dens = np.asarray(dens)
+    if not carve_frac:
+        # Uncarved (room-y) cloud: trim the Poisson balloon (section 8).
+        mesh.remove_vertices_by_mask(dens < np.quantile(dens, 0.07))
+    # ponytail: carved clouds skip the trim entirely — Poisson is watertight by
+    # construction, the carve + de-stray crop already bound the volume, and any
+    # density trim punches holes over bare (glossy/dark) patches where Poisson's
+    # bridge is the honest choice. Webbing > swiss cheese.
+    # Crop hallucinated surface outside the observed volume.
+    aabb = pcd.get_axis_aligned_bounding_box()
+    aabb = o3d.geometry.AxisAlignedBoundingBox(
+        aabb.get_min_bound() - 0.03 * aabb.get_extent(),
+        aabb.get_max_bound() + 0.03 * aabb.get_extent())
+    mesh = mesh.crop(aabb)
+    if len(mesh.triangles) == 0:
+        raise StageError("E403", "Geometry reconstruction failed for this capture.",
+                         dev="empty Poisson output")
+    out = ctx.d("mesh") / "raw_highpoly.ply"
+    o3d.io.write_triangle_mesh(str(out), mesh)
+    return {"outputs": ["mesh/raw_highpoly.ply"], "tris": len(mesh.triangles),
+            "poisson_depth": depth, "object_point_fraction": carve_frac}
+
+
+def clean_mesh(ctx: Ctx):
+    import trimesh
+    m = trimesh.load(ctx.job_dir / "mesh" / "raw_highpoly.ply", process=False)
+    before = len(m.faces)
+    m.update_faces(m.nondegenerate_faces())
+    m.update_faces(m.unique_faces())
+    m.remove_unreferenced_vertices()
+    m.export(ctx.job_dir / "mesh" / "clean_highpoly.ply")
+    return {"outputs": ["mesh/clean_highpoly.ply"], "tris": len(m.faces),
+            "faces_removed": before - len(m.faces)}
+
+
+def _carve_fringe_faces(ctx: Ctx, m):
+    """Section 8 mask-visibility carving at face level, occlusion-aware: only
+    views where a face is the actually-visible surface (ray test) get a vote.
+    Background chunks hiding behind/under the object project inside its
+    silhouette from most views — but from the few views that truly see them,
+    they're outside the mask, and those are now the only votes that count."""
+    import open3d as o3d
+    import pycolmap
+    from PIL import Image
+    rec = pycolmap.Reconstruction(str(ctx.job_dir / "dense" / "workspace" / "sparse"))
+    cent = m.triangles_center
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(
+        o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(m.vertices),
+                                  o3d.utility.Vector3iVector(m.faces))))
+    seen = np.zeros(len(cent))
+    outside = np.zeros(len(cent))
+    for img in rec.images.values():
+        mpath = ctx.job_dir / "masks" / (Path(img.name).stem + ".png")
+        if not mpath.exists():
+            continue
+        mask = np.asarray(Image.open(mpath).convert("L")) > 127
+        h, w = mask.shape
+        cfw = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
+        M = cfw.matrix()
+        Xc = cent @ M[:, :3].T + M[:, 3]
+        z = Xc[:, 2]
+        K = rec.cameras[img.camera_id].calibration_matrix()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = K[0, 0] * Xc[:, 0] / z + K[0, 2]
+            v = K[1, 1] * Xc[:, 1] / z + K[1, 2]
+        inb = (z > 1e-6) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        # Visibility: first ray hit from the camera must be (near) this face.
+        C = -M[:, :3].T @ M[:, 3]
+        d = cent - C
+        dist = np.linalg.norm(d, axis=1)
+        rays = o3d.core.Tensor(np.hstack([np.broadcast_to(C, cent.shape),
+                                          d / dist[:, None]]).astype(np.float32))
+        t_hit = scene.cast_rays(rays)["t_hit"].numpy()
+        vis = np.abs(t_hit - dist) < 0.02 * dist + 1e-6
+        idx = np.where(inb & vis)[0]
+        seen[idx] += 1
+        outside[idx] += ~mask[v[idx].astype(int), u[idx].astype(int)]
+    # ponytail: conservative on purpose — the aggressive variant (seen>=3, 60%,
+    # patch-wise) condemned thin rim faces in scattered micro-patches; MeshFix
+    # rebuilt those into distorted geometry with scrambled textures.
+    drop = (seen >= 5) & (outside >= 0.75 * seen)
+    area = m.area_faces
+    if area[drop].sum() > 0.30 * area.sum():
+        ctx.warn("Background trimming was skipped to avoid deleting the subject.")
+        return m
+    m.update_faces(~drop)
+    m.remove_unreferenced_vertices()
+    return m
+
+
+def _drop_small_patches(m, drop, max_frac=0.10):
+    """Delete only *small* connected patches of condemned faces. Background
+    chunks are a few % each; a subject-sized region wrongly condemned (e.g.
+    rembg excluding the stand) stays intact."""
+    import scipy.sparse as sp
+    fa = m.face_adjacency
+    both = drop[fa[:, 0]] & drop[fa[:, 1]]
+    n = len(m.faces)
+    g = sp.coo_matrix((np.ones(int(both.sum())), (fa[both, 0], fa[both, 1])), shape=(n, n))
+    ncomp, lab = sp.csgraph.connected_components(g + g.T, directed=False)
+    area = m.area_faces
+    drop_area = np.bincount(lab, weights=np.where(drop, area, 0.0), minlength=ncomp)
+    small_patch = drop_area <= max_frac * area.sum()
+    final = drop & small_patch[lab]
+    m.update_faces(~final)
+    m.remove_unreferenced_vertices()
+    return m
+
+
+def _carve_background_color(ctx: Ctx, m):
+    """Color-based background removal: learn the backdrop's color signature from
+    pixels *outside* the strict masks (guaranteed background), then condemn faces
+    whose observed (fused-cloud) color matches it. Catches background seen
+    *through* gaps in the object that every mask-based vote calls 'inside'."""
+    import open3d as o3d
+    from PIL import Image
+    from scipy.spatial import cKDTree
+
+    import cv2
+    ws_images = ctx.job_dir / "dense" / "workspace" / "images"
+    samples = []
+    frames = sorted(ws_images.glob("*.jpg"))
+    for f in frames[:: max(1, len(frames) // 15)]:
+        mpath = ctx.job_dir / "masks" / (f.stem + ".png")
+        if not mpath.exists():
+            continue
+        img = np.asarray(Image.open(f).convert("RGB"), dtype=np.float32)
+        mask = np.asarray(Image.open(mpath).convert("L")) > 127
+        # Sample only the ring just outside the silhouette: that's the support
+        # surface the object sits on — not the unrelated room behind it.
+        k = max(9, (max(mask.shape) // 20) | 1)
+        ring = (cv2.dilate(mask.astype(np.uint8), np.ones((k, k), np.uint8)) > 0) & ~mask
+        bg = img[ring]
+        if len(bg):
+            samples.append(bg[:: max(1, len(bg) // 4000)])
+    if not samples:
+        return m
+    bg = np.concatenate(samples)
+    mu, sigma = np.median(bg, 0), bg.std(0) + 5.0
+
+    pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
+    pts = np.asarray(pcd.points)
+    cols = np.asarray(pcd.colors) * 255.0
+    tree = cKDTree(pts)
+    sample = pts[np.random.default_rng(0).choice(len(pts), min(20000, len(pts)), replace=False)]
+    spacing = float(np.median(tree.query(sample, k=2)[0][:, 1]))
+    dist, idx = tree.query(m.triangles_center, workers=-1)
+    z = np.abs(cols[idx] - mu) / sigma
+    # Condemn only faces actually observed (near a fused point) whose color sits
+    # inside the background distribution on every channel.
+    drop = (dist < 4 * spacing) & (z.max(1) < 2.0)
+    return _drop_small_patches(m, drop)
+
+
+def _cut_support_plane(ctx: Ctx, m):
+    """Section 8 background signal #2: RANSAC the dominant plane (table/floor) in
+    the full fused cloud and cut everything at/below it. Catches table fragments
+    under the object that project inside its silhouette (mask votes can't see
+    occlusion, so the fringe carve misses them)."""
+    import open3d as o3d
+    pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
+    diag = float(np.linalg.norm(pcd.get_max_bound() - pcd.get_min_bound()))
+    plane, inliers = pcd.segment_plane(distance_threshold=0.004 * diag,
+                                       ransac_n=3, num_iterations=1000)
+    if len(inliers) < 0.10 * len(pcd.points):
+        return m  # no dominant support plane in view
+    n, d = np.array(plane[:3]), plane[3]
+    s = m.triangles_center @ n + d
+    if np.median(s) < 0:  # orient so the object sits on the positive side
+        n, d, s = -n, -d, -s
+    mdiag = float(np.linalg.norm(m.extents))
+    drop = s < 0.005 * mdiag
+    area = m.area_faces
+    if area[drop].sum() > 0.35 * area.sum():
+        ctx.warn("Support-surface removal was skipped to avoid deleting the subject.")
+        return m
+    m.update_faces(~drop)
+    m.remove_unreferenced_vertices()
+    return m
+
+
+def remove_artifacts(ctx: Ctx):
+    import trimesh
+    m = trimesh.load(ctx.job_dir / "mesh" / "clean_highpoly.ply", process=False)
+    # ponytail: face-level mask carve disabled entirely — every variant tried
+    # (plain, occlusion-aware, patch-wise, conservative) preceded scrambled
+    # textures/distorted geometry after MeshFix, while no-carve runs were clean.
+    # Background chunks it targeted need SAM2-quality masks, not more thresholds.
+    try:
+        m = _cut_support_plane(ctx, m)
+    except Exception as e:
+        (ctx.d("logs") / "RemoveArtifacts.log").open("a").write(f"\nplane cut failed: {e}\n")
+    # ponytail: color-based carving disabled — the ring sample includes the
+    # object's own shadow, whose colors overlap the object; it punched
+    # distributed micro-holes that MeshFix rebuilt into distorted geometry.
+    # Revisit only with a proper illumination-invariant background model.
+    parts = m.split(only_watertight=False)
+    if len(parts) > 1:
+        areas = np.array([p.area for p in parts])
+        # Section 8: keep the largest component + components >2% of its area.
+        keep = [p for p, a in zip(parts, areas) if a >= 0.02 * areas.max()]
+        kept = trimesh.util.concatenate(keep)
+        if kept.area >= 0.60 * m.area:  # over-removal guard (section 5)
+            m = kept
+        else:
+            ctx.warn("Background removal was skipped to avoid deleting the subject.")
+    # ponytail: mask-visibility carving and support-plane cut (section 8) need the
+    # GenerateMasks stage — not in MVP; component analysis covers floaters.
+    m.export(ctx.job_dir / "mesh" / "object_highpoly.ply")
+    return {"outputs": ["mesh/object_highpoly.ply"], "components": len(parts),
+            "tris": len(m.faces)}
+
+
+def fill_holes(ctx: Ctx):
+    import trimesh
+    m = trimesh.load(ctx.job_dir / "mesh" / "object_highpoly.ply", process=False)
+    n_boundary = len(m.outline().entities) if not m.is_watertight else 0
+    trimesh.repair.fill_holes(m)
+    if not m.is_watertight:
+        # MeshFix closes what trimesh can't: the open base + carve cut-lines
+        # (section 8 base-closing, generalized). Guarded against over-repair.
+        try:
+            import pymeshfix
+            mf = pymeshfix.MeshFix(m.vertices.copy(), m.faces.copy())
+            mf.repair()
+            # pymeshfix is pinned (0.18.1): .points/.faces is its only array API
+            m2 = trimesh.Trimesh(mf.points, mf.faces)
+            if m2.area >= 0.80 * m.area and len(m2.faces) >= 0.5 * len(m.faces):
+                m = m2
+            else:
+                ctx.warn("Some gaps couldn't be closed without distorting the model.")
+        except Exception as e:
+            (ctx.d("logs") / "FillHoles.log").open("a").write(f"\nmeshfix failed: {e}\n")
+    trimesh.smoothing.filter_taubin(m, lamb=0.5, nu=0.53, iterations=8)
+    trimesh.repair.fix_normals(m)
+    m.export(ctx.job_dir / "mesh" / "filled_highpoly.ply")
+    jwrite(ctx.job_dir / "mesh" / "repair_report.json",
+           {"boundary_loops_before": n_boundary, "watertight_after": bool(m.is_watertight)})
+    return {"outputs": ["mesh/filled_highpoly.ply", "mesh/repair_report.json"],
+            "watertight": bool(m.is_watertight)}
+
+
+def decimate_mesh(ctx: Ctx):
+    import open3d as o3d
+    src = o3d.io.read_triangle_mesh(str(ctx.job_dir / "mesh" / "filled_highpoly.ply"))
+    out = {}
+    for name, target in (("export", ctx.tier["export_tris"]), ("preview", ctx.tier["preview_tris"])):
+        mesh = src if len(src.triangles) <= target else src.simplify_quadric_decimation(target)
+        p = ctx.job_dir / "mesh" / f"{name}.ply"
+        o3d.io.write_triangle_mesh(str(p), mesh)
+        out[name] = len(mesh.triangles)
+    return {"outputs": ["mesh/export.ply", "mesh/preview.ply"], **out}
+
+
+# --------------------------------------------------------------------------- #
+# Phase E — Texturing (section 2 stages 30-32, section 9)
+# --------------------------------------------------------------------------- #
+
+def _vertex_color_fallback(ctx: Ctx):
+    """Transfer fused-cloud colors to the export mesh (spec's 'we still gave you something')."""
+    import open3d as o3d
+    import trimesh
+    from scipy.spatial import cKDTree
+    pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
+    pts, cols = np.asarray(pcd.points), (np.asarray(pcd.colors) * 255).astype(np.uint8)
+    m = trimesh.load(ctx.job_dir / "mesh" / "export.ply", process=False)
+    _, idx = cKDTree(pts).query(m.vertices, workers=-1)
+    m.visual = trimesh.visual.ColorVisuals(m, vertex_colors=cols[idx])
+    m.export(ctx.job_dir / "mesh" / "textured_vertexcolor.ply")
+    ctx.texture_mode = "vertex"
+    ctx.warn("Photo-projected textures were unavailable for this run; colors were baked "
+             "per-vertex instead.")
+
+
+def _fullres_texture_workspace(ctx: Ctx):
+    """Section 9's #1 rule: texture from the original-resolution frames, not the
+    work-res SfM copies — poses transfer, resolution doesn't have to. Scales the
+    solved intrinsics up to each original's true size, undistorts the originals
+    with them, and returns (sparse_dir, images_dir) for TextureMesh. Returns
+    None when there's nothing to gain or anything looks off (caller falls back
+    to the work-res workspace)."""
+    import pycolmap
+    from PIL import Image
+
+    originals = ctx.job_dir / "selected_frames" / "originals"
+    rec = pycolmap.Reconstruction(str(ctx.job_dir / "sfm" / "sparse" / "0"))
+    # fx, fy, cx, cy lead the params for the OPENCV model we solve with; the
+    # distortion coefficients (k1 k2 p1 p2) are dimensionless.
+    rescaled, gained = {}, False
+    for img in rec.images.values():
+        src = originals / img.name
+        if not src.exists():
+            return None
+        with Image.open(src) as im:
+            ow, oh = im.size
+        cam = rec.cameras[img.camera_id]
+        prev = rescaled.get(img.camera_id)
+        if prev is not None and prev != (ow, oh):
+            return None  # one shared camera, mixed original sizes — don't guess
+        if prev is None:
+            sx, sy = ow / cam.width, oh / cam.height
+            if abs(sx - sy) > 0.01 * max(sx, sy):
+                return None  # aspect mismatch — don't guess
+            if sx > 1.01:  # only rescale cameras that actually gain resolution
+                p = np.asarray(cam.params, dtype=float).copy()
+                p[[0, 2]] *= sx  # fx, cx
+                p[[1, 3]] *= sy  # fy, cy (exact even with rounding asymmetry)
+                cam.params = p
+                cam.width, cam.height = ow, oh
+                gained = True
+            rescaled[img.camera_id] = (ow, oh)
+    if not gained:
+        return None  # originals are no bigger than the work-res copies
+    full_ws = ctx.job_dir / "dense" / "texws_full"
+    shutil.rmtree(full_ws, ignore_errors=True)
+    scaled_model = full_ws / "sparse_scaled"
+    scaled_model.mkdir(parents=True)
+    rec.write(str(scaled_model))
+    sh(ctx, "GenerateTextures",
+       f'colmap image_undistorter --image_path "{originals}" '
+       f'--input_path "{scaled_model}" --output_path "{full_ws}" --output_type COLMAP')
+    return full_ws / "sparse", full_ws / "images"
+
+
+def generate_textures(ctx: Ctx):
+    """OpenMVS TextureMesh (Waechter MRF, section 9); vertex-color fallback otherwise."""
+    dense = ctx.job_dir / "dense"
+    ws = dense / "workspace"
+    mesh_file = ctx.job_dir / "mesh" / "export.ply"
+    if shutil.which("InterfaceCOLMAP") and shutil.which("TextureMesh") \
+            and not Path("/opt/OPENMVS_BUILD_FAILED").exists():
+        try:
+            # Prefer original-resolution sources (section 9 #1 rule); any failure
+            # in that path falls back to the proven work-res dense workspace.
+            sparse_src, image_dir, tex_source = ws / "sparse", ws / "images", "workres"
+            try:
+                full = _fullres_texture_workspace(ctx)
+                if full:
+                    sparse_src, image_dir, tex_source = full[0], full[1], "fullres"
+            except Exception as e:
+                (ctx.d("logs") / "GenerateTextures.log").open("a").write(
+                    f"\nfull-res texture workspace failed, using work-res: {e}\n")
+            # Slim workspace with only sparse/: InterfaceCOLMAP v2.3.0 buffer-overflows
+            # reading COLMAP 4.x stereo/ depth maps, which TextureMesh doesn't need.
+            texws = dense / "texws"
+            shutil.rmtree(texws, ignore_errors=True)
+            shutil.copytree(sparse_src, texws / "sparse")
+            sh(ctx, "GenerateTextures",
+               f'InterfaceCOLMAP -i "{texws}" -o "{dense}/scene.mvs" '
+               f'--image-folder "{image_dir}" -w "{dense}"')
+            sh(ctx, "GenerateTextures",
+               f'TextureMesh "{dense}/scene.mvs" --mesh-file "{mesh_file}" '
+               f'--export-type obj -o "{dense}/textured.mvs" -w "{dense}"')
+            objs = list(dense.glob("*.obj"))
+            if not objs:
+                raise RuntimeError("TextureMesh produced no OBJ")
+            mesh_dir = ctx.job_dir / "mesh"
+            for f in list(dense.glob("textured*")):
+                if f.suffix.lower() in (".obj", ".mtl", ".png", ".jpg", ".jpeg"):
+                    shutil.move(str(f), mesh_dir / f"textured{f.suffix.lower()}"
+                                if f.suffix.lower() in (".obj", ".mtl") else mesh_dir / f.name)
+            ctx.texture_mode = "mrf"
+            return {"outputs": ["mesh/textured.obj"], "mode": "mrf",
+                    "texture_source": tex_source}
+        except Exception as e:
+            (ctx.d("logs") / "GenerateTextures.log").open("a").write(f"\nfallback: {e}\n")
+    _vertex_color_fallback(ctx)
+    return {"outputs": ["mesh/textured_vertexcolor.ply"], "mode": "vertex"}
+
+
+def generate_texture_atlas(ctx: Ctx):
+    """Atlas tiers (section 9). MVP: downscale the TextureMesh atlas; no xatlas re-bake."""
+    from PIL import Image
+    if ctx.texture_mode != "mrf":
+        return {"outputs": [], "skipped": "no MRF texture"}
+    tex_dir = ctx.d("textures")
+    mesh_dir = ctx.job_dir / "mesh"
+    sources = [f for f in mesh_dir.iterdir() if f.suffix.lower() in (".png", ".jpg", ".jpeg")]
+    if not sources:
+        return {"outputs": [], "skipped": "no atlas image found"}
+    img = Image.open(sources[0]).convert("RGB")
+    tiers = {}
+    for name, size in (("atlas_4k", 4096), ("atlas_2k", 2048), ("atlas_1k", 1024)):
+        if size > max(img.size):
+            continue  # don't fabricate a tier above the source resolution
+        s = size / max(img.size)
+        t = img if s == 1 else img.resize(
+            (round(img.width * s), round(img.height * s)), Image.LANCZOS)
+        t.save(tex_dir / f"{name}.png")
+        tiers[name] = t.size
+    return {"outputs": ["textures/"], "source": sources[0].name,
+            "source_size": list(img.size), "tiers": tiers}
+
+
+# --------------------------------------------------------------------------- #
+# Phase F — Outputs (section 2 stages 33-38, section 13)
+# --------------------------------------------------------------------------- #
+
+def _load_deliverable_mesh(ctx: Ctx):
+    import trimesh
+    if ctx.texture_mode == "mrf":
+        return trimesh.load(ctx.job_dir / "mesh" / "textured.obj", force="mesh")
+    return trimesh.load(ctx.job_dir / "mesh" / "textured_vertexcolor.ply", process=False)
+
+
+def generate_preview_glb(ctx: Ctx):
+    from PIL import Image
+    m = _load_deliverable_mesh(ctx)
+    # Web tier: 2K atlas (section 13).
+    if ctx.texture_mode == "mrf":
+        atlas2k = ctx.job_dir / "textures" / "atlas_2k.png"
+        if atlas2k.exists() and getattr(m.visual, "material", None) is not None:
+            m.visual.material.image = Image.open(atlas2k)
+    out = ctx.d("preview") / "model.glb"
+    data = m.export(file_type="glb")
+    if len(data) > 25 * 2**20 and ctx.texture_mode == "mrf":  # hard cap, section 13
+        m.visual.material.image = m.visual.material.image.resize((1024, 1024))
+        data = m.export(file_type="glb")
+    if len(data) > 25 * 2**20:
+        raise StageError("E601", "Preview generation failed — downloads are still available.",
+                         dev=f"GLB {len(data)/2**20:.0f}MB exceeds 25MB cap")
+    out.write_bytes(data)
+    # ponytail: meshopt/KTX2 compression (gltfpack) and thumbnail render skipped — plain
+    # GLB previews fine in <model-viewer>; add gltfpack when preview load time matters.
+    return {"outputs": ["preview/model.glb"], "glb_mb": round(len(data) / 2**20, 2)}
+
+
+def render_turntable(ctx: Ctx):
+    """Viewer-independent texture proof (spec section 13 thumbnail): flat-shaded
+    views sampled from the deliverable's own UVs/texture. macOS Quick Look has
+    both dropped and scrambled GLB textures in preview (two false alarms) —
+    this PNG ships with the job as ground truth."""
+    from render_glb import render_views
+    m = _load_deliverable_mesh(ctx)
+    out = ctx.d("preview") / "turntable.png"
+    render_views(m, out, title=ctx.job_dir.name)
+    return {"outputs": ["preview/turntable.png"]}
+
+
+def generate_exports(ctx: Ctx):
+    """Per-format fan-out; single-format failure = badge, not job failure (section 13)."""
+    import trimesh
+    exports = ctx.d("exports")
+    status = {}
+
+    try:  # HQ GLB — job fails without any GLB (section 11)
+        data = _load_deliverable_mesh(ctx).export(file_type="glb")
+        (exports / "model_hq.glb").write_bytes(data)
+        status["glb_hq"] = "ok"
+    except Exception as e:
+        status["glb_hq"] = f"failed: {e}"
+        if not (ctx.job_dir / "preview" / "model.glb").exists():
+            raise StageError("E601", "Something went wrong preparing your model.",
+                             dev=str(e)[-1500:])
+
+    try:  # OBJ package
+        zpath = exports / "zips" / "obj_package.zip"
+        zpath.parent.mkdir(exist_ok=True)
+        if ctx.texture_mode == "mrf":
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in (ctx.job_dir / "mesh").iterdir():
+                    if f.name.startswith("textured") and f.suffix.lower() in \
+                            (".obj", ".mtl", ".png", ".jpg", ".jpeg"):
+                        z.write(f, f.name)
+            status["obj"] = "ok"
+        else:
+            status["obj"] = "unavailable: no photo-projected texture"
+    except Exception as e:
+        status["obj"] = f"failed: {e}"
+
+    try:  # STL with watertight gate + one repair round (section 8) — never ship broken
+        m = trimesh.load(ctx.job_dir / "mesh" / "export.ply", process=False)
+        if not m.is_watertight:
+            trimesh.repair.fill_holes(m)
+            trimesh.repair.fix_normals(m)
+        if m.is_watertight and m.is_winding_consistent:
+            m.export(exports / "model.stl")
+            status["stl"] = "ok"
+        else:
+            status["stl"] = "unavailable: this scan isn't sealed enough for 3D printing (E602)"
+    except Exception as e:
+        status["stl"] = f"failed: {e}"
+
+    try:  # dense point cloud PLY — the "we still gave you something" artifact
+        import open3d as o3d
+        pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
+        if len(pcd.points) > 10_000_000:
+            pcd = pcd.random_down_sample(10_000_000 / len(pcd.points))
+        o3d.io.write_point_cloud(str(exports / "pointcloud.ply"), pcd)
+        status["ply"] = "ok"
+    except Exception as e:
+        status["ply"] = f"failed: {e}"
+
+    # ponytail: FBX/USDZ need Blender-headless / OpenUSD toolchains (section 13) —
+    # badge as unavailable; add on first user request, generated from mesh/export.ply.
+    status["fbx"] = status["usdz"] = "not implemented in MVP"
+    jwrite(exports / "export_manifest.json", status)
+    for fmt, s in status.items():
+        if s != "ok" and "not implemented" not in s:
+            ctx.warn(f"{fmt.upper()} export: {s}")
+    return {"outputs": ["exports/"], "formats": status}
+
+
+def package_results(ctx: Ctx):
+    exports = ctx.job_dir / "exports"
+    zdir = ctx.d("exports", "zips")
+    bundle = zdir / "all_formats.zip"
+    checksums = {}
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in list(exports.glob("*")) + [ctx.job_dir / "preview" / "model.glb",
+                                            ctx.job_dir / "preview" / "turntable.png"]:
+            if f.is_file() and f.suffix != ".zip":
+                z.write(f, f.name)
+                checksums[f.name] = sha256(f.read_bytes()).hexdigest()[:16]
+    jwrite(zdir / "manifest.json", {"checksums": checksums})
+    return {"outputs": ["exports/zips/"], "bundle_mb": round(bundle.stat().st_size / 2**20, 2)}
+
+
+# --------------------------------------------------------------------------- #
+# Quality report (section 11) — always written, even on failure
+# --------------------------------------------------------------------------- #
+
+def _lin(x, lo, hi):
+    """Map metric to a [0.5, 1.0] dimension subscore (section 11 clamping)."""
+    if x is None:
+        return 0.5
+    return float(np.clip(0.5 + 0.5 * (x - lo) / (hi - lo), 0.5, 1.0))
+
+
+def _environment():
+    """Runtime provenance: which image/library versions produced this output.
+    Unpinned deps changing across image rebuilds made bisecting output
+    regressions guesswork once — never again."""
+    from importlib.metadata import version
+    env = {}
+    for pkg in ("numpy", "opencv-python-headless", "open3d", "trimesh", "scipy",
+                "pymeshfix", "pycolmap", "rembg", "pillow", "imagehash"):
+        try:
+            env[pkg] = version(pkg)
+        except Exception:
+            env[pkg] = None
+    try:
+        out = subprocess.run("colmap help", shell=True, capture_output=True, text=True)
+        env["colmap"] = (out.stdout + out.stderr).strip().splitlines()[0]
+    except Exception:
+        env["colmap"] = None
+    env["texturemesh_available"] = bool(shutil.which("TextureMesh"))
+    return env
+
+
+def generate_quality_report(ctx: Ctx, status: str, error: dict | None):
+    M = ctx.metrics
+    dims = {
+        "capture": min(_lin(M.get("SelectBestFrames", {}).get("kept"), 20, 60),
+                       _lin(M.get("ScoreImages", {}).get("median_sharpness"), 25, 100)),
+        "alignment": min(_lin(M.get("RunSfM", {}).get("registration_rate"), 0.40, 0.90),
+                         _lin(4.0 - (M.get("RunBundleAdjustment", {})
+                                     .get("mean_reprojection_error_px") or 4.0), 0, 2.5)),
+        "geometry": _lin(M.get("FuseDepthMaps", {}).get("points"), 15_000, 500_000),
+        "texture": {"mrf": 1.0, "vertex": 0.7}.get(ctx.texture_mode, 0.5),
+    }
+    score = round(100 * float(np.prod([np.clip(v, 0.5, 1.0) for v in dims.values()])))
+    badge = ("Excellent" if score >= 85 else "Good" if score >= 70
+             else "Fair" if score >= 50 else "Poor")
+    gpu_stages = {"RunSfM", "RunDenseReconstruction", "FuseDepthMaps"}
+    report = {
+        "job_id": ctx.job_dir.name, "status": status, "input_type": ctx.input_type,
+        "tier": ctx.params.get("tier", "preview"), "score": score, "badge": badge,
+        "dimensions": dims, "stage_status": ctx.stage_status, "timings_s": ctx.timings,
+        "metrics": M, "warnings": ctx.warnings, "errors": ctx.errors, "error": error,
+        "cost": {"wall_seconds": round(sum(ctx.timings.values()), 1),
+                 "gpu_seconds": round(sum(v for k, v in ctx.timings.items()
+                                          if k in gpu_stages), 1)},
+        "environment": _environment(),
+    }
+    jwrite(ctx.job_dir / "reports" / "quality.json", report)
+    jwrite(ctx.job_dir / "reports" / "quality_user.json",
+           {"status": status, "score": score, "badge": badge, "warnings": ctx.warnings,
+            "error": (error or {}).get("user_message")})
+    jwrite(ctx.job_dir / "reports" / "timing.json", ctx.timings)
+    return report
+
+
+# --------------------------------------------------------------------------- #
+# Runner — sequential MVP of the section 5 job graph, boundaries intact
+# --------------------------------------------------------------------------- #
+
+STAGES = [
+    ("ValidateInput", validate_input),
+    ("ExtractVideoFrames", extract_video_frames),   # video only
+    ("ScoreImages", score_images),
+    ("SelectBestFrames", select_best_frames),
+    ("NormalizeImages", normalize_images),
+    # GenerateMasks: optional per spec, not in MVP (section 2 stage 12)
+    ("RunSfM", run_sfm),
+    ("RunBundleAdjustment", run_bundle_adjustment),
+    ("GenerateSparseCloud", generate_sparse_cloud),
+    # GenerateGaussianSplat: spec says v1.x, don't block MVP (section 10)
+    ("RunDenseReconstruction", run_dense_reconstruction),
+    ("GenerateMasks", generate_masks),
+    ("FuseDepthMaps", fuse_depth_maps),
+    ("GenerateMesh", generate_mesh),
+    ("CleanMesh", clean_mesh),
+    ("RemoveArtifacts", remove_artifacts),
+    ("FillHoles", fill_holes),
+    ("DecimateMesh", decimate_mesh),
+    ("GenerateTextures", generate_textures),
+    ("GenerateTextureAtlas", generate_texture_atlas),
+    ("GeneratePreviewGLB", generate_preview_glb),
+    ("RenderTurntable", render_turntable),
+    ("GenerateExports", generate_exports),
+    ("PackageResults", package_results),
+]
+
+# Masks are warn-only per spec (section 5 GenerateMasks): a failure must not kill the job.
+NONFATAL = {"GenerateMasks", "GenerateTextureAtlas", "GeneratePreviewGLB", "RenderTurntable"}
+
+
+def _degrade(ctx: Ctx, stage: str):
+    """Section 14 degradation ladder — there is no bigger instance, only smaller settings."""
+    if stage in ("RunDenseReconstruction", "FuseDepthMaps"):
+        ctx.tier["dense_max"] = max(ctx.tier["dense_max"] // 2, 500)
+        print(f"    degrading: dense resolution -> {ctx.tier['dense_max']}px")
+    elif stage == "GenerateMesh":
+        ctx.tier["poisson_depth"] = max(ctx.tier["poisson_depth"] - 1, 7)
+
+
+def run_job(job_dir, params: dict, checkpoint=None) -> dict:
+    """checkpoint: called after each stage's manifest write (e.g. Modal volume
+    commit) so a preempted container resumes at the right stage."""
+    ctx = Ctx(job_dir, params)
+    manifests = ctx.d("metadata", "manifests")
+    done_pct, status, error = 0.0, "complete", None
+    dirty = False  # once any stage re-runs, downstream caches are stale
+    t_job = time.time()
+
+    for name, fn in STAGES:
+        if name == "ExtractVideoFrames" and ctx.input_type != "video":
+            ctx.stage_status[name] = "skipped"
+            continue
+
+        # Manifest-based resume (section 4 / M1): skip stages whose outputs survive
+        # — unless an upstream stage re-ran this run (its outputs supersede the cache).
+        mpath = manifests / f"{name}.json"
+        if mpath.exists() and not dirty:
+            man = json.loads(mpath.read_text())
+            if all((ctx.job_dir / o).exists() for o in man.get("outputs", [])):
+                ctx.stage_status[name] = "cached"
+                ctx.metrics[name] = man.get("metrics", {})
+                if name == "ValidateInput":
+                    ctx.input_type = ctx.metrics[name].get("input_type")
+                    v = json.loads((ctx.job_dir / "metadata" / "validation.json").read_text())
+                    ctx.video_path = Path(v["video"]) if v.get("video") else None
+                if name == "GenerateTextures":
+                    ctx.texture_mode = ctx.metrics[name].get("mode")
+                done_pct += PROGRESS.get(name, 0)
+                print(f"[{done_pct:5.1f}%] {name}: cached, skipping")
+                continue
+
+        print(f"[{done_pct:5.1f}%] {name} — {USER_LABELS.get(name, name)} ...")
+        t0, attempt, max_attempts = time.time(), 0, 2
+        while True:
+            try:
+                result = fn(ctx) or {}
+                break
+            except StageError as e:
+                attempt += 1
+                if e.transient and attempt < max_attempts:
+                    print(f"    transient failure ({e.code}), retrying with reduced settings")
+                    _degrade(ctx, name)
+                    continue
+                result = e
+                break
+            except Exception as e:
+                result = StageError("E999", "Something went wrong processing your capture.",
+                                    dev=traceback.format_exc()[-3000:])
+                (ctx.d("logs") / f"{name}.log").open("a").write(f"\n{result.dev}\n")
+                break
+
+        ctx.timings[name] = round(time.time() - t0, 1)
+
+        if isinstance(result, StageError):
+            ctx.errors.append({"stage": name, "code": result.code,
+                               "user_message": result.user_message, "dev": result.dev})
+            if name in NONFATAL:
+                ctx.stage_status[name] = "failed_nonfatal"
+                ctx.warn(result.user_message)
+                print(f"    non-fatal failure in {name}: {result.code}")
+                continue
+            ctx.stage_status[name] = "failed"
+            status, error = "failed", {"stage": name, "code": result.code,
+                                       "user_message": result.user_message}
+            print(f"    FAILED {name} [{result.code}]: {result.user_message}")
+            break
+
+        ctx.stage_status[name] = "succeeded"
+        dirty = True
+        ctx.metrics[name] = {k: v for k, v in result.items() if k != "outputs"}
+        jwrite(mpath, {"stage": name, "status": "succeeded", "outputs": result.get("outputs", []),
+                       "metrics": ctx.metrics[name], "duration_s": ctx.timings[name]})
+        if checkpoint:
+            try:
+                checkpoint()
+            except Exception:
+                pass
+        done_pct += PROGRESS.get(name, 0)
+        brief = {k: v for k, v in ctx.metrics[name].items() if not isinstance(v, (dict, list))}
+        print(f"[{done_pct:5.1f}%] {name}: done in {ctx.timings[name]}s {brief}")
+
+    if status == "complete" and ctx.warnings:
+        status = "complete_with_warnings"
+    report = generate_quality_report(ctx, status, error)
+    jwrite(ctx.job_dir / "reports" / "job.json",
+           {"status": status, "error": error, "total_wall_s": round(time.time() - t_job, 1)})
+    print(f"[100.0%] job {ctx.job_dir.name}: {status} — score {report['score']} ({report['badge']})")
+    return report
+
+
+if __name__ == "__main__":
+    # Local dev runner (needs colmap/ffmpeg + python deps installed locally).
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--job-dir", required=True)
+    ap.add_argument("--tier", default="preview", choices=list(TIERS))
+    a = ap.parse_args()
+    jd = Path(a.job_dir)
+    (jd / "raw").mkdir(parents=True, exist_ok=True)
+    src = Path(a.input)
+    shutil.copy2(src, jd / "raw" / src.name)
+    run_job(jd, {"tier": a.tier})

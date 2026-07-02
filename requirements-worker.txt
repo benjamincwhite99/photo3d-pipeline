@@ -1,0 +1,17 @@
+# Python deps for running reconstruction_pipeline.py on the local 5070 Ti worker.
+# Same pins as the Modal container image (pipeline_modal.py) — keep them in sync.
+# Use a python 3.11 venv (open3d 0.18 has no 3.12+ wheels).
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+pillow==12.3.0
+pillow-heif==1.4.0
+imagehash==4.3.2
+trimesh==4.12.2
+scipy==1.17.1
+networkx==3.6.1
+open3d==0.18.0
+rembg==2.0.69
+onnxruntime==1.27.0
+pycolmap==4.1.0
+pymeshfix==0.18.1
+matplotlib==3.9.4
