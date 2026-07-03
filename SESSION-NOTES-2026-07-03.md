@@ -1,4 +1,36 @@
-# Session Notes — GLB→STL Manufacturing Layer (Tracks A+B), 2026-07-03
+# Session Notes — 2026-07-03 (overnight): STL geometry layer + detail-recovery research
+
+## TL;DR — everything accomplished this session
+
+1. **Track A shipped** — adaptive export triangle budget (phoenix STL 300k → 517k tris,
+   sneaker 300k → 457k), sized by measured mesh detail instead of a flat tier constant.
+2. **Track B shipped** — high-poly→export detail transfer (recovers what Taubin smoothing
+   blurred off the export mesh), with a 1-ring coherence gate so incoherent MVS noise
+   never transfers. Correspondence helper `_nearest_on_mesh` is built to be reused by the
+   future xatlas/normal-map bake.
+3. **`--surface smooth|detailed|auto` shipped** (both entrypoints; default `auto` = old
+   behavior). Ben's 3-way Bambu verdict: smooth marginally best, kept off by default.
+4. **Both reference jobs re-run E2E on Modal** with the new code (in-place manifest
+   resume): scores held (phoenix 91, sneaker 100), STL gate ok, `render_glb.py` texture
+   check clean. `test_gates.py` grew 8 → 11 tests, all passing.
+5. **Two measured dead-ends documented** so they never get rebuilt: (a) detail-vs-noise
+   is not decidable from local geometry (shoe and phoenix have near-identical roughness
+   stats); (b) Taubin iteration count can't reach cm-scale waviness — that's a data
+   (full-tier/dense-res) problem.
+6. **Detail-recovery-from-photos research track run to a verdict** (see
+   `DETAIL-RECOVERY-EXPERIMENT.md`): DA-V2-Small depth residual carries no feather-scale
+   signal (10× below noise floor); Stage-2 demo rig built anyway
+   (`experiments/detail-recovery/`, zero pipeline changes) and produces watertight demo
+   STLs; a parallel session's **Apple Depth Pro** benchmark hit the same non-convergence
+   (`DEPTH-PRO-BENCHMARK-2026-07-03.md`). Two monocular depth models flatlining 10→50(→100)
+   views = wrong signal class; parked with normals-space as the only live variant.
+7. **Worker note**: no new pipeline dependencies were added — `requirements-worker.txt`
+   is unchanged and the 5070 Ti bootstrap (`WORKER-SETUP.md` / `NEXT-SESSION.md`) is
+   unaffected. The experiment stack (torch/transformers) is experiment-only, not pipeline.
+
+---
+
+# Part 1 — GLB→STL Manufacturing Layer (Tracks A+B)
 
 One session: stopped the STL pipeline from discarding real measured geometry. Two changes,
 both inside `decimate_mesh` — no new stages, no new deps, topology never touched, so the
