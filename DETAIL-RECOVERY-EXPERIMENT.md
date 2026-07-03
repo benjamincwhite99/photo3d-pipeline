@@ -1,9 +1,11 @@
 # Detail Recovery from Source Photos — Experiment Proposal
 
-Prepared 2026-07-03. Status: **Stage 0–1 run 2026-07-03 — KILLED at the Stage 1 gate
-for depth-residual recovery.** See "Stage 0/1 results" at the bottom. Do not build
-Stage 2 fusion on the depth path; the only live variant is normals-space, aimed at
-the planned normal-map bake (GLB appearance), not STL geometry. This is deliberately kept
+Prepared 2026-07-03. Status: **Stage 0–2 run 2026-07-03. DA-V2-Small's depth residual
+carries no recoverable detail (the Stage 1 verdict stands for that model), but the full
+experiment rig — per-view residuals, conservative cross-view fusion, demo STL output —
+is built and reusable in `experiments/detail-recovery/`. Parked pending stronger models;
+see "Stage 2 demo + forward look" at the bottom for the candidate list and the go/no-go
+numbers the next model has to beat.** This is deliberately kept
 out of `reconstruction_pipeline.py` and out of the Fable 5 build brief
 (`outputs/fable5_glb_to_stl_prompt.md`) until a small, cheap offline experiment (Stage
 1 below) shows the core idea actually works on real captures. Track A and Track B in
@@ -214,3 +216,49 @@ bake** (perceived detail in the GLB), where a wrong bump costs a shading artifac
 physically wrong print. If detail recovery is revisited, revisit it there, with the
 diffusion-checkpoint license gate from this doc applied first. For the STL itself, the
 honest levers remain: full tier, dense resolution, and capture quality.
+
+---
+
+## Stage 2 demo + forward look — 2026-07-03, later the same night
+
+Despite the Stage 1 kill, a standalone demo displacer was built out of curiosity
+(`experiments/detail-recovery/stage2_demo_displace.py` — zero pipeline changes, delete
+that one file to remove the capability). It implements this doc's conservative fusion:
+per-view residuals sampled at each visible export-mesh vertex, ≥3 views must agree on
+sign and rough magnitude (median + MAD gate), cap 0.005×diag, applied along vertex
+normals. Ben's eyeball verdict on the resulting STL: **"pretty sick actually"** — the
+output is a legitimate, watertight, printable STL and visually more interesting than the
+statistics predicted. Worth keeping on the exploration list.
+
+Measured facts to carry forward (they discipline the next attempt):
+
+- 10 views: 25.7% of vertices displaced after the vote, offset RMS 3.9pm of diag.
+- 50 views: 26.9%, 4.3pm. **5× more views bought ~nothing** — per-view model bias is
+  view-correlated, so N-view voting doesn't converge toward agreed detail. A better
+  *model*, not more views, is the lever.
+- Watertight + winding survive displacement by construction (topology untouched), so the
+  STL gate is never the obstacle.
+- The vote rejects ~73% of well-observed vertices under DA-V2-Small; that rejection rate
+  is effectively a model-quality meter. A model that actually sees surface geometry
+  should push it way down.
+
+**Next exploration = stronger models** (Ben's call, and consistent with the data — the
+fusion machinery is now built and reusable; only the per-view prediction quality was the
+bottleneck). Candidates beyond the original table, in rough order of promise:
+
+| Model | Why | Check first |
+|---|---|---|
+| **Apple Depth Pro** | Sharp metric depth with boundary-accurate output — built for exactly the "crisp fine structure" regime DA-V2 blurs away | License (Apple's release terms), inference cost |
+| **Marigold / Marigold-LCM** | Diffusion-grade fine detail, already in the original table; LCM variant cuts the diffusion cost | SD-checkpoint license lineage, per-image cost at 50-image scale |
+| **StableNormal** | Normals are where fine relief actually lives; a normals→displacement integration step over the mesh graph would slot into the same fusion code | License + the integration step is new code |
+| **GeoWizard** | Joint depth+normals in one pass | Same |
+| **MoGe-class geometry models** | Direct point-map regression, newer generation than DA-V2 | License, domain fit |
+
+Method note for the next run: keep everything else identical (same 10/50 phoenix frames,
+same crop protocol, same vote) so the model swap is the only variable — the scripts
+already take the prediction directory as an argument, so a new model only needs a new
+`stage1_infer_depth.py` variant writing the same `.npy` format. The go/no-go numbers to
+beat: vote rejection ≪ 73%, and 10→50 views should *increase* agreed coverage if the
+signal is real. Regenerate everything with the commands at the top of each script; the
+demo STLs and heatmaps live in the session scratchpad (ephemeral) — regenerate rather
+than hunt for them.
