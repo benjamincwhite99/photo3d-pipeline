@@ -1087,3 +1087,25 @@ SAM2 masks, splats, base-capping.
 worker PC exists as of 2026-07-02. `WORKER-SETUP.md` in the repo is the bootstrap path
 (CUDA 12.8+/sm_120 COLMAP source build per §0, pinned OpenMVS recipe mirrored from the
 Modal image, pinned python deps in `requirements-worker.txt`).
+
+### §19 update — STL geometry layer: adaptive decimation + detail transfer (2026-07-03)
+
+`DecimateMesh` no longer deletes measured geometry for a file-size constant. Two changes,
+both inside the stage (no new stages/deps; topology untouched, so the §8 STL gate holds
+by construction):
+
+- **Adaptive export budget**: `export_tris` scales off the source mesh's area-weighted
+  fraction of >8° dihedrals (up to 3× tier base, capped at source tris). Reference jobs:
+  300k → 517k (phoenix, detail 0.36) / 457k (sneaker, detail 0.26). Preview budget stays
+  flat (viewer perf).
+- **High-poly→export detail transfer**: export vertices displaced along their own normals
+  to the nearest true surface of `object_highpoly` (pre-Taubin — measured to be where the
+  recoverable detail lives; `filled_highpoly` was a no-op source since quadric keeps
+  surviving vertices on-surface). Offsets capped at 0.005×bbox-diag, unreliable
+  correspondences zeroed. Phoenix mean error to the true unsmoothed surface halved.
+- The high-poly↔low-poly correspondence is isolated in `_nearest_on_mesh` — the pending
+  xatlas/normal-map bake (item 1) consumes the same query per-texel; build once, use twice.
+
+Verified: in-place manifest-resume of both reference jobs (scores held 91/100), STL gate
+passing, `render_glb.py` texture check clean, `test_gates.py` 10/10.
+Details in `SESSION-NOTES-2026-07-03.md`.

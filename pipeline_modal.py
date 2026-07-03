@@ -147,7 +147,7 @@ def _pack_folder(folder: Path) -> bytes:
 
 
 @app.local_entrypoint()
-def main(input: str, tier: str = "preview", job_id: str = ""):
+def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "auto"):
     src = Path(input).expanduser()
     if not src.exists():
         raise SystemExit(f"Input not found: {src}")
@@ -163,7 +163,7 @@ def main(input: str, tier: str = "preview", job_id: str = ""):
 
     job_id = job_id or uuid.uuid4().hex[:8]
     print(f"Job {job_id}: uploading {filename} ({len(data)/2**20:.1f} MB), tier={tier}")
-    result = process_job.remote(job_id, filename, data, {"tier": tier})
+    result = process_job.remote(job_id, filename, data, {"tier": tier, "surface": surface})
 
     out_dir = Path("outputs") / job_id
     for rel, blob in result["files"].items():

@@ -839,21 +839,127 @@ def fill_holes(ctx: Ctx):
                 ctx.warn("Some gaps couldn't be closed without distorting the model.")
         except Exception as e:
             (ctx.d("logs") / "FillHoles.log").open("a").write(f"\nmeshfix failed: {e}\n")
-    trimesh.smoothing.filter_taubin(m, lamb=0.5, nu=0.53, iterations=8)
+    # surface=smooth: user-declared smooth-material object (leather, plastic).
+    # MVS noise on flat panels reads as defects, and no local geometric statistic
+    # can tell it from real detail (measured 2026-07-03: shoe and phoenix have
+    # near-identical roughness stats) — so the prior comes from the user.
+    taubin_iters = 20 if ctx.params.get("surface") == "smooth" else 8
+    trimesh.smoothing.filter_taubin(m, lamb=0.5, nu=0.53, iterations=taubin_iters)
     trimesh.repair.fix_normals(m)
     m.export(ctx.job_dir / "mesh" / "filled_highpoly.ply")
     jwrite(ctx.job_dir / "mesh" / "repair_report.json",
            {"boundary_loops_before": n_boundary, "watertight_after": bool(m.is_watertight)})
     return {"outputs": ["mesh/filled_highpoly.ply", "mesh/repair_report.json"],
-            "watertight": bool(m.is_watertight)}
+            "watertight": bool(m.is_watertight), "taubin_iters": taubin_iters}
+
+
+def _export_tri_target(tm, base: int) -> tuple:
+    """Track A: adapt the export budget to how much fine detail the capture
+    actually reconstructed, instead of one flat tier constant. Detail measure:
+    area-weighted fraction of face-adjacency edges whose dihedral angle exceeds
+    8 deg — flat/smooth captures stay at the tier budget, detailed ones scale up
+    to 3x, always capped at the source triangle count (decimation never *adds*).
+    Quadric decimation already picks *where* to cut well; this only sizes the
+    budget it cuts to."""
+    ang = tm.face_adjacency_angles
+    if len(ang) == 0:
+        return base, 0.0
+    w = tm.area_faces[tm.face_adjacency].mean(axis=1)
+    detail = float(np.average(ang > np.radians(8.0), weights=w))
+    target = int(base * (1.0 + 2.0 * detail))
+    return min(max(target, base), len(tm.faces)), detail
+
+
+def _nearest_on_mesh(src_mesh, points):
+    """Shared high-poly<->low-poly correspondence: nearest true-surface point on
+    src_mesh for each query point. Used by the Track B detail transfer below,
+    and built to be reused by the planned xatlas re-bake + normal-map bake
+    (design doc section 8) — that bake needs the identical query, per-texel
+    instead of per-vertex. Build it once, use it twice."""
+    import open3d as o3d
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(src_mesh))
+    res = scene.compute_closest_points(o3d.core.Tensor(points.astype(np.float32)))
+    return res["points"].numpy().astype(np.float64)
+
+
+# Track B detail source, decided by measurement on both reference jobs
+# (2026-07-03): filled_highpoly is a near-no-op — quadric decimation keeps the
+# surviving vertices on the source surface (mean err ~1e-8 xdiag), so there is
+# nothing to pull them toward. object_highpoly (pre-Taubin) is where the real
+# recoverable detail lives: phoenix mean err to the true unsmoothed surface
+# halved (1.1e-4 -> 4.5e-5 xdiag), STL gate still passed on both jobs. The
+# MeshFix-sealed base that exists only in filled_highpoly gets no valid
+# correspondence there and is correctly left untouched by the dist guard.
+DETAIL_SOURCE = "object_highpoly.ply"
+
+
+def _smooth_offsets(s, tris, n_pass=2):
+    """Coherence gate for the detail transfer: average the signed offsets over
+    the 1-ring a few times before applying them. Real detail is spatially
+    correlated across neighboring vertices and survives; per-vertex MVS noise
+    is incoherent and cancels toward zero — so only coherent structure
+    transfers. This is the geometric half of the detail-vs-noise split; the
+    other half (same wavelength, smooth material) is not decidable from the
+    mesh at all and comes from params["surface"]."""
+    import scipy.sparse as sp
+    e = np.r_[tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]
+    n = len(s)
+    w = sp.coo_matrix((np.ones(2 * len(e)),
+                       (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])),
+                      shape=(n, n)).tocsr()
+    deg = np.maximum(np.asarray(w.sum(1)).ravel(), 1.0)
+    for _ in range(n_pass):
+        s = (w @ s) / deg
+    return s
+
+
+def _transfer_highpoly_detail(mesh, src) -> dict:
+    """Track B: displace each export vertex along its own normal to the nearest
+    true surface of the high-poly source — recovers real, measured geometry that
+    quadric decimation moved off-surface. Photos/colors never enter, so no
+    albedo-vs-geometry ambiguity is possible. Topology is untouched, so the STL
+    gate's watertight/winding checks are preserved by construction."""
+    import open3d as o3d
+    mesh.compute_vertex_normals()
+    v = np.asarray(mesh.vertices)
+    n = np.asarray(mesh.vertex_normals)
+    diag = float(np.linalg.norm(mesh.get_max_bound() - mesh.get_min_bound()))
+    cap = 0.005 * diag  # bbox-relative, matching _carve_fringe_faces-style thresholds
+    delta = _nearest_on_mesh(src, v) - v
+    s = np.einsum("ij,ij->i", delta, n)   # signed along-normal offset
+    dist = np.linalg.norm(delta, axis=1)
+    # Zero (don't clamp) unreliable correspondences: offset beyond cap, or a
+    # mostly-tangential nearest point (grazing match at thin parts) — displacing
+    # along those invents geometry instead of recovering it.
+    s = np.where((np.abs(s) <= cap) & (dist <= 2.0 * cap), s, 0.0)
+    s = _smooth_offsets(s, np.asarray(mesh.triangles))
+    mesh.vertices = o3d.utility.Vector3dVector(v + s[:, None] * n)
+    return {"detail_moved_frac": round(float((s != 0).mean()), 4),
+            "detail_mean_offset_frac": float(np.abs(s).mean() / diag),
+            "detail_p95_offset_frac": float(np.quantile(np.abs(s), 0.95) / diag)}
 
 
 def decimate_mesh(ctx: Ctx):
     import open3d as o3d
+    import trimesh
+    tm = trimesh.load(ctx.job_dir / "mesh" / "filled_highpoly.ply", process=False)
+    export_target, detail_frac = _export_tri_target(tm, ctx.tier["export_tris"])
     src = o3d.io.read_triangle_mesh(str(ctx.job_dir / "mesh" / "filled_highpoly.ply"))
-    out = {}
-    for name, target in (("export", ctx.tier["export_tris"]), ("preview", ctx.tier["preview_tris"])):
+    out = {"export_target": export_target, "detail_frac": round(detail_frac, 4)}
+    for name, target in (("export", export_target), ("preview", ctx.tier["preview_tris"])):
         mesh = src if len(src.triangles) <= target else src.simplify_quadric_decimation(target)
+        if name == "export":
+            if ctx.params.get("surface") == "smooth":
+                # Smooth-material object: the pre-Taubin "detail" is noise by
+                # the user's own declaration — don't transfer it back.
+                out["detail_transfer"] = "skipped: surface=smooth"
+            else:
+                if mesh is src:  # undecimated: copy so preview doesn't inherit displacement
+                    mesh = o3d.geometry.TriangleMesh(src)
+                detail_src = src if DETAIL_SOURCE == "filled_highpoly.ply" else \
+                    o3d.io.read_triangle_mesh(str(ctx.job_dir / "mesh" / DETAIL_SOURCE))
+                out.update(_transfer_highpoly_detail(mesh, detail_src))
         p = ctx.job_dir / "mesh" / f"{name}.ply"
         o3d.io.write_triangle_mesh(str(p), mesh)
         out[name] = len(mesh.triangles)
@@ -1331,9 +1437,12 @@ if __name__ == "__main__":
     ap.add_argument("--input", required=True)
     ap.add_argument("--job-dir", required=True)
     ap.add_argument("--tier", default="preview", choices=list(TIERS))
+    ap.add_argument("--surface", default="auto", choices=["auto", "smooth", "detailed"],
+                    help="smooth: heavy Taubin + no detail transfer (leather/plastic); "
+                         "detailed/auto: current behavior")
     a = ap.parse_args()
     jd = Path(a.job_dir)
     (jd / "raw").mkdir(parents=True, exist_ok=True)
     src = Path(a.input)
     shutil.copy2(src, jd / "raw" / src.name)
-    run_job(jd, {"tier": a.tier})
+    run_job(jd, {"tier": a.tier, "surface": a.surface})
