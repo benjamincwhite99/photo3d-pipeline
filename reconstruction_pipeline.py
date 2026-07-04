@@ -82,7 +82,7 @@ class StageError(Exception):
 
 class Ctx:
     def __init__(self, job_dir: Path, params: dict):
-        self.job_dir = Path(job_dir)
+        self.job_dir = Path(job_dir).resolve()
         self.params = params
         self.tier = dict(TIERS[params.get("tier", "preview")])
         self.input_type = None          # "video" | "photos"
@@ -802,14 +802,26 @@ def remove_artifacts(ctx: Ctx):
     # object's own shadow, whose colors overlap the object; it punched
     # distributed micro-holes that MeshFix rebuilt into distorted geometry.
     # Revisit only with a proper illumination-invariant background model.
-    parts = m.split(only_watertight=False)
+    # Vectorized in place of m.split(): split()/submesh() builds one Trimesh
+    # Python object per connected component (plus a fill_holes() call each,
+    # under submesh's repair=True default) -- fine for dozens of floaters, but
+    # a noisy high-depth Poisson mesh can fragment into hundreds of thousands
+    # of tiny islands, and materializing that many mesh objects measured 40GB+
+    # RSS and didn't finish in 10+ minutes even with repair=False. Component
+    # labels + face masking give the identical kept mesh via array ops only.
+    parts = trimesh.graph.connected_components(
+        m.face_adjacency, min_len=1, nodes=np.arange(len(m.faces)))
     if len(parts) > 1:
-        areas = np.array([p.area for p in parts])
+        face_areas = m.area_faces
+        areas = np.array([face_areas[idx].sum() for idx in parts])
         # Section 8: keep the largest component + components >2% of its area.
-        keep = [p for p, a in zip(parts, areas) if a >= 0.02 * areas.max()]
-        kept = trimesh.util.concatenate(keep)
-        if kept.area >= 0.60 * m.area:  # over-removal guard (section 5)
-            m = kept
+        keep_idx = np.concatenate(
+            [idx for idx, a in zip(parts, areas) if a >= 0.02 * areas.max()])
+        keep_mask = np.zeros(len(m.faces), dtype=bool)
+        keep_mask[keep_idx] = True
+        if face_areas[keep_mask].sum() >= 0.60 * m.area:  # over-removal guard (section 5)
+            m.update_faces(keep_mask)
+            m.remove_unreferenced_vertices()
         else:
             ctx.warn("Background removal was skipped to avoid deleting the subject.")
     # ponytail: mask-visibility carving and support-plane cut (section 8) need the
