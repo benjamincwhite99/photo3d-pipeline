@@ -17,8 +17,9 @@ import numpy as np
 from PIL import Image
 
 from reconstruction_pipeline import (
-    Ctx, StageError, _drop_small_patches, _export_tri_target, _transfer_highpoly_detail,
-    generate_quality_report, select_best_frames,
+    Ctx, StageError, _drop_small_patches, _export_stl, _export_tri_target,
+    _poisson_depth_for, _print_transform, _transfer_highpoly_detail,
+    generate_quality_report, jwrite, select_best_frames,
 )
 
 REPO = Path(__file__).parent
@@ -56,12 +57,17 @@ def test_happy_path():
     assert result["blur_reject_pct"] == 0.0
 
 
-def test_relative_floor_keeps_sharpest_65pct():
-    # Section 6 design: the floor is percentile-35 — even uniformly-sharp captures
-    # shed their (relatively) softest 35%.
+def test_relative_floor_capped_at_absolute_sharp():
+    # The percentile-35 floor is capped at LapVar 100: a uniformly sharp capture
+    # keeps all its coverage instead of shedding a relative 35%.
     scores = {f"f_{i:06d}.jpg": frame(sharp=200 + i) for i in range(100)}
     result, _ = run_selection(scores)
-    assert result["kept"] == 65, result
+    assert result["kept"] == 100, result
+
+    # Soft-heavy captures (all below the cap) still shed their softest ~35%.
+    scores = {f"f_{i:06d}.jpg": frame(sharp=30 + i * 0.5) for i in range(100)}
+    result, _ = run_selection(scores)
+    assert 60 <= result["kept"] <= 70, result
 
 
 def test_e201_blur_reject():
@@ -224,12 +230,79 @@ def test_coherence_gate():
     assert resid.std() < 0.35 * 0.012, f"incoherent noise must be suppressed, {resid.std():.4f}"
 
 
+def test_poisson_depth_chooser():
+    # Coarse cloud -> shallow octree (floor 7); fine cloud -> deeper, capped at
+    # tier+2 and the hard RAM cap 11; degenerate spacing -> tier default.
+    assert _poisson_depth_for(1 / 100, 1.0, 9) == 7
+    assert _poisson_depth_for(1 / 1000, 1.0, 9) == 10
+    assert _poisson_depth_for(1 / 10000, 1.0, 9) == 11    # tier+2
+    assert _poisson_depth_for(1 / 100000, 1.0, 10) == 11  # hard cap
+    assert _poisson_depth_for(0.0, 1.0, 9) == 9
+    assert _poisson_depth_for(float("nan"), 1.0, 9) == 9
+
+
+def test_stl_normalization():
+    import trimesh
+    job = Path(tempfile.mkdtemp(prefix="stl_"))
+    try:
+        ctx = Ctx(job, {"tier": "preview", "target_size_mm": 100.0})
+        # A box resting on a support plane tilted 30° about x, arbitrary units.
+        m = trimesh.creation.box(extents=[2.0, 1.0, 0.5])
+        R = trimesh.transformations.rotation_matrix(np.radians(30), [1, 0, 0])
+        m.apply_transform(R)
+        n = R[:3, :3] @ np.array([0.0, 0.0, 1.0])
+        jwrite(job / "metadata" / "support_plane.json",
+               {"plane": [*n, -1.23], "inlier_frac": 0.5})
+        stats = _print_transform(ctx, m)
+        assert stats["orientation"] == "support-plane"
+        assert abs(max(m.extents) - 100.0) < 1e-6, m.extents
+        assert abs(m.bounds[0][2]) < 1e-6, "base must rest at z=0"
+        lo, hi = m.bounds  # centered in XY
+        assert abs(lo[0] + hi[0]) < 1e-6 and abs(lo[1] + hi[1]) < 1e-6
+        # Rotation undone: extents are the box's own proportions again.
+        assert np.allclose(sorted(m.extents), [25, 50, 100], atol=1e-4), m.extents
+        assert m.is_watertight
+
+        # No plane recorded -> orientation preserved, scale/base still applied.
+        ctx2 = Ctx(Path(tempfile.mkdtemp(prefix="stl2_")), {"tier": "preview"})
+        m2 = trimesh.creation.box(extents=[2.0, 1.0, 0.5])
+        stats2 = _print_transform(ctx2, m2)
+        shutil.rmtree(ctx2.job_dir, ignore_errors=True)
+        assert stats2["orientation"] == "as-scanned"
+        assert abs(max(m2.extents) - 100.0) < 1e-6
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
+
+
+def test_stl_repair_ladder():
+    import trimesh
+    job = Path(tempfile.mkdtemp(prefix="ladder_"))
+    try:
+        ctx = Ctx(job, {"tier": "preview"})
+        # Export mesh with a hole punched in it: the gate must seal, normalize,
+        # and pass printability.
+        m = trimesh.creation.icosphere(subdivisions=3)
+        m.update_faces(~np.isin(np.arange(len(m.faces)), [0, 1, 2]))
+        assert not m.is_watertight
+        m.export(ctx.d("mesh") / "export.ply")
+        exports = ctx.d("exports")
+        sealed, report = _export_stl(ctx, exports)
+        assert sealed is not None and (exports / "model.stl").exists(), report
+        assert report["watertight"] and report["winding_consistent"], report
+        assert report["components"] == 1
+        assert report["self_intersecting"] is False, report
+        assert abs(max(sealed.extents) - 100.0) < 1e-6
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
+
+
 if __name__ == "__main__":
-    for fn in (test_happy_path, test_relative_floor_keeps_sharpest_65pct,
+    for fn in (test_happy_path, test_relative_floor_capped_at_absolute_sharp,
                test_e201_blur_reject, test_phash_dedup_and_e202,
                test_cap_thinning, test_clip_hi_rejected, test_reference_scores,
                test_drop_small_patches, test_adaptive_export_target,
-               test_detail_transfer, test_coherence_gate):
+               test_detail_transfer, test_coherence_gate, test_poisson_depth_chooser,
+               test_stl_normalization, test_stl_repair_ladder):
         fn()
         print(f"ok  {fn.__name__}")
     print("all gate tests passed")

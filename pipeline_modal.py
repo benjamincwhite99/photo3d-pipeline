@@ -9,6 +9,7 @@ artifact layout are identical, so it also runs locally (see README).
 Usage:
     modal run pipeline_modal.py --input ./test_video.mp4
     modal run pipeline_modal.py --input ./test_photos.zip --tier full
+    modal run pipeline_modal.py --input ./video.mp4 --tier print --target-size-mm 120
     modal run pipeline_modal.py --input ./photo_folder/
 """
 
@@ -89,8 +90,8 @@ image = (
         "rembg==2.0.69", "onnxruntime==1.27.0", "pycolmap==4.1.0",
         "pymeshfix==0.18.1", "matplotlib==3.9.4",
     )
-    # Bake the rembg u2net weights into the image (avoids a ~170MB download per container)
-    .run_commands('python -c "from rembg import new_session; new_session(\'u2net\')"')
+    # Bake the rembg isnet weights into the image (avoids a ~180MB download per container)
+    .run_commands('python -c "from rembg import new_session; new_session(\'isnet-general-use\')"')
     .env({"PATH": "/opt/openmvs/build/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"})
     .add_local_python_source("reconstruction_pipeline")
     .add_local_python_source("render_glb")
@@ -147,7 +148,8 @@ def _pack_folder(folder: Path) -> bytes:
 
 
 @app.local_entrypoint()
-def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "auto"):
+def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "auto",
+         target_size_mm: float = 100.0):
     src = Path(input).expanduser()
     if not src.exists():
         raise SystemExit(f"Input not found: {src}")
@@ -163,7 +165,9 @@ def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "au
 
     job_id = job_id or uuid.uuid4().hex[:8]
     print(f"Job {job_id}: uploading {filename} ({len(data)/2**20:.1f} MB), tier={tier}")
-    result = process_job.remote(job_id, filename, data, {"tier": tier, "surface": surface})
+    result = process_job.remote(job_id, filename, data,
+                                {"tier": tier, "surface": surface,
+                                 "target_size_mm": target_size_mm})
 
     out_dir = Path("outputs") / job_id
     for rel, blob in result["files"].items():
