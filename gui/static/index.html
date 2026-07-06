@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Photo3D Pipeline</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <h1>Photo3D Pipeline</h1>
+    <div class="topbar-sub">local worker &middot; RTX 5070 Ti</div>
+  </header>
+
+  <div class="layout">
+
+    <aside class="panel controls">
+
+      <section>
+        <h2>1. Input</h2>
+        <div id="dropzone" class="dropzone">
+          <div class="dz-icon">&#8595;</div>
+          <div class="dz-text">Drag a video, or photos / a photo zip</div>
+          <div class="dz-sub">or</div>
+          <button id="browseBtn" type="button" class="btn secondary">Browse files</button>
+          <input id="fileInput" type="file" multiple hidden
+                 accept=".mp4,.mov,.m4v,.avi,.mkv,.webm,.jpg,.jpeg,.png,.heic,.heif,.tif,.tiff,.webp,.bmp,.zip">
+        </div>
+        <div id="uploadStatus" class="upload-status"></div>
+      </section>
+
+      <section>
+        <h2>2. Settings</h2>
+        <label class="field">
+          <span>Quality tier</span>
+          <select id="tierSelect"></select>
+          <span id="tierHelp" class="help"></span>
+        </label>
+        <label class="field">
+          <span>Surface mode</span>
+          <select id="surfaceSelect"></select>
+          <span id="surfaceHelp" class="help"></span>
+        </label>
+        <label class="field">
+          <span>Job name <em>(optional)</em></span>
+          <input id="jobName" type="text" placeholder="auto-generated if left blank">
+          <span class="help">Reuse a name to resume that job from its last completed stage.</span>
+        </label>
+      </section>
+
+      <button id="startBtn" class="btn primary" disabled>Start reconstruction</button>
+
+      <section>
+        <h2>Past &amp; current jobs</h2>
+        <div id="jobHistory" class="job-history"></div>
+      </section>
+
+    </aside>
+
+    <main class="panel main">
+
+      <section id="progressSection" class="progress-section hidden">
+        <div class="progress-head">
+          <span id="stageLabel" class="stage-label">Starting…</span>
+          <span id="pctLabel" class="pct-label">0.0%</span>
+        </div>
+        <div class="progress-bar-track">
+          <div id="progressBarFill" class="progress-bar-fill"></div>
+        </div>
+        <div class="progress-foot">
+          <span id="elapsedLabel">elapsed 0s</span>
+          <span id="etaLabel">estimating…</span>
+        </div>
+      </section>
+
+      <section class="terminal-section">
+        <div class="terminal-head">
+          <span>Log</span>
+          <span id="jobIdLabel" class="job-id-label"></span>
+        </div>
+        <pre id="terminal" class="terminal"></pre>
+      </section>
+
+      <section id="resultSection" class="result-section hidden">
+        <div id="resultBadge" class="result-badge"></div>
+        <img id="turntable" class="turntable" alt="turntable preview">
+        <div class="result-actions">
+          <button id="openFolderBtn" class="btn secondary">Open job folder</button>
+          <button id="exportBtn" class="btn secondary">Copy to outputs/</button>
+        </div>
+      </section>
+
+    </main>
+
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
