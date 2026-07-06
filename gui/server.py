@@ -38,6 +38,12 @@ JOBS_DIR = REPO_DIR / "jobs"
 UPLOADS_DIR = REPO_DIR / "gui_uploads"
 WIN_OUTPUTS_DIR = Path("/mnt/c/Users/Ben/Desktop/3d Model Pipeline Worker/outputs")
 WSL_DISTRO = "Ubuntu-24.04"
+# OpenMVS's TextureMesh/InterfaceCOLMAP live here (WORKER-SETUP.md step 5) and are
+# normally reached via a ~/.bashrc PATH export -- which this server's own launch
+# environment may or may not have sourced. Setting it explicitly for the job
+# subprocess avoids a silent fallback to vertex-color texturing (score ~64 vs ~91)
+# if the server process itself started without that PATH entry.
+OPENMVS_BIN = "/opt/openmvs/build/bin"
 ALLOWED_SUBDIRS = {"preview", "exports", "reports", "metadata", "logs"}
 
 sys.path.insert(0, str(PIPELINE_DIR))
@@ -138,9 +144,10 @@ def run_job_process(job: Job):
            "--input", str(job.input_path),
            "--job-dir", f"jobs/{job.id}",
            "--tier", job.tier, "--surface", job.surface]
+    env = {**os.environ, "PATH": f"{OPENMVS_BIN}:{os.environ.get('PATH', '')}"}
     try:
         proc = subprocess.Popen(cmd, cwd=str(REPO_DIR), stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, bufsize=1)
+                                 stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
     except OSError as e:
         job.status, job.error, job.ended_at = "error", str(e), time.time()
         job.publish({"type": "end"})
