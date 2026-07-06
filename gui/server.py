@@ -29,6 +29,13 @@ from queue import Queue, Empty
 from flask import Flask, Response, abort, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
+# Set once this server is reachable from the internet (via ngrok) so the
+# printbridge site's Supabase Edge Function proxy can reach /api/* — every
+# other caller (including a browser hitting the tunnel URL directly) gets
+# rejected. Never commit a real value; export it in the shell that launches
+# this server, e.g. `export WORKER_API_KEY=...` before `python server.py`.
+WORKER_API_KEY = os.environ.get("WORKER_API_KEY")
+
 PIPELINE_DIR = Path(__file__).resolve().parent.parent  # this repo, e.g. .../3d Model Pipeline Worker
 PIPELINE_SCRIPT = PIPELINE_DIR / "reconstruction_pipeline.py"
 
@@ -57,6 +64,21 @@ def live_pipeline():
     return pipeline
 
 app = Flask(__name__, static_folder="static", static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024  # 2GB — bounds upload size once reachable publicly
+
+
+@app.before_request
+def _require_worker_key():
+    # Local-only endpoints (the Edge-window GUI hitting 127.0.0.1) stay open;
+    # only /api/* needs gating since that's the surface the public ngrok
+    # tunnel + Supabase proxy actually exercise.
+    if not request.path.startswith("/api/"):
+        return
+    if not WORKER_API_KEY:
+        return  # no key configured (pure local use) — behave as before
+    if request.headers.get("X-Worker-Key") != WORKER_API_KEY:
+        abort(401)
+
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
