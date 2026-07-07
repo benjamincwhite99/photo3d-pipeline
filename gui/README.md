@@ -10,8 +10,14 @@ changes you make here take effect on the next run automatically.
 ## Launch
 
 Double-click **`Launch Pipeline GUI.bat`** in the repo root. It starts the
-server inside WSL (if not already running) and opens it in an app-style Edge
-window (`--app=`, no tabs/address bar).
+server inside WSL (if not already running), starts the ngrok tunnel for the
+public fotoscraft.com worker proxy (if ngrok is available), and opens it in
+an app-style Edge window (`--app=`, no tabs/address bar).
+
+Defaults: WSL distro `Ubuntu-24.04`, local port `5151`, ngrok domain
+`satiable-stagnate-unissued.ngrok-free.dev`. Override with
+`PHOTO3D_WSL_DISTRO`, `PHOTO3D_GUI_PORT`, `PHOTO3D_NGROK_DOMAIN`, or
+`NGROK_EXE` if this machine changes.
 
 ## How it's wired
 

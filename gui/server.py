@@ -35,6 +35,7 @@ from werkzeug.utils import secure_filename
 # rejected. Never commit a real value; export it in the shell that launches
 # this server, e.g. `export WORKER_API_KEY=...` before `python server.py`.
 WORKER_API_KEY = os.environ.get("WORKER_API_KEY")
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 PIPELINE_DIR = Path(__file__).resolve().parent.parent  # this repo, e.g. .../3d Model Pipeline Worker
 PIPELINE_SCRIPT = PIPELINE_DIR / "reconstruction_pipeline.py"
@@ -76,6 +77,8 @@ def _require_worker_key():
         return
     if not WORKER_API_KEY:
         return  # no key configured (pure local use) — behave as before
+    if request.host.split(":", 1)[0].lower() in LOCAL_HOSTS:
+        return
     if request.headers.get("X-Worker-Key") != WORKER_API_KEY:
         abort(401)
 
