@@ -296,13 +296,94 @@ def test_stl_repair_ladder():
         shutil.rmtree(job, ignore_errors=True)
 
 
+def test_mesh_quality_metrics():
+    import trimesh
+    from mesh_metrics import mesh_quality
+
+    # Clean icosphere: watertight, one component, no defects of any kind.
+    m = trimesh.creation.icosphere(subdivisions=3)
+    q = mesh_quality(m, check_self_intersections=True)
+    assert q["watertight"] and q["winding_consistent"], q
+    assert q["components"] == 1 and q["boundary_loops"] == 0, q
+    assert q["nonmanifold_edges"] == 0 and q["degenerate_faces"] == 0, q
+    assert q["self_intersecting_pairs"] == 0 and q["self_intersect_check"] == "exact", q
+    assert q["min_angle_deg_p05"] > 20, q  # icosphere triangles are near-equilateral
+
+    # Punch two separated holes: two boundary loops, boundary edges, not watertight.
+    holed = m.copy()
+    far = np.argmin(m.triangles_center @ m.triangles_center[0])  # opposite side
+    holed.update_faces(~np.isin(np.arange(len(m.faces)), [0, int(far)]))
+    q = mesh_quality(holed)
+    assert not q["watertight"] and q["boundary_loops"] == 2, q
+    assert q["boundary_edges"] == 6, q  # two triangular holes
+
+    # A fin sharing one edge with a surface face: a non-manifold edge (3 faces).
+    v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0.5, 0.5, 1.0]])
+    f = np.array([[0, 1, 2], [1, 3, 2], [1, 2, 4]])  # edge (1,2) borne by all three
+    q = mesh_quality(trimesh.Trimesh(v, f, process=False))
+    assert q["nonmanifold_edges"] == 1, q
+
+    # Two interpenetrating spheres in one mesh: self-intersections detected.
+    a = trimesh.creation.icosphere(subdivisions=3)
+    b = trimesh.creation.icosphere(subdivisions=3)
+    b.apply_translation([1.0, 0, 0])  # radius 1 each -> deep overlap
+    both = trimesh.util.concatenate([a, b])
+    q = mesh_quality(both, check_self_intersections=True)
+    assert q["self_intersecting_pairs"] > 0, q
+
+
+def test_base_planarity():
+    import trimesh
+    from mesh_metrics import base_planarity
+
+    # Box resting on z=0: the bottom band is perfectly planar.
+    m = trimesh.creation.box(extents=[2.0, 1.0, 0.5])
+    m.apply_translation([0, 0, 0.25])  # base at z=0
+    flat = base_planarity(m, [0.0, 0.0, 1.0, 0.0])
+    assert flat is not None and flat < 1e-6, flat
+
+    # Ragged base: jitter the bottom vertices along z — planarity must read it.
+    ragged = m.copy()
+    v = ragged.vertices.copy()
+    bottom = v[:, 2] < 1e-9
+    v[bottom, 2] += np.random.default_rng(0).uniform(0, 0.02, bottom.sum())
+    ragged.vertices = v
+    rough = base_planarity(ragged, [0.0, 0.0, 1.0, 0.0])
+    assert rough is not None and rough > flat + 0.5, (flat, rough)
+
+
+def test_texture_coverage():
+    from mesh_metrics import texture_coverage
+
+    # Two UV-mapped quads with no shared vertices = two charts, full coverage.
+    obj = "\n".join([
+        "v 0 0 0", "v 1 0 0", "v 1 1 0", "v 0 1 0",
+        "vt 0 0", "vt 0.5 0", "vt 0.5 0.5", "vt 0 0.5",
+        "f 1/1 2/2 3/3", "f 1/1 3/3 4/4",
+        "v 2 0 0", "v 3 0 0", "v 3 1 0", "v 2 1 0",
+        "vt 0.6 0.6", "vt 1 0.6", "vt 1 1", "vt 0.6 1",
+        "f 5/5 6/6 7/7", "f 5/5 7/7 8/8", ""])
+    d = Path(tempfile.mkdtemp(prefix="texcov_"))
+    try:
+        p = d / "textured.obj"
+        p.write_text(obj)
+        cov = texture_coverage(p)
+        assert cov["textured_face_ratio"] == 1.0, cov
+        assert cov["patches"] == 2, cov
+        assert 0 < cov["uv_area_fraction"] <= 1.5, cov
+        assert cov["largest_patch_face_frac"] == 0.5, cov
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for fn in (test_happy_path, test_relative_floor_capped_at_absolute_sharp,
                test_e201_blur_reject, test_phash_dedup_and_e202,
                test_cap_thinning, test_clip_hi_rejected, test_reference_scores,
                test_drop_small_patches, test_adaptive_export_target,
                test_detail_transfer, test_coherence_gate, test_poisson_depth_chooser,
-               test_stl_normalization, test_stl_repair_ladder):
+               test_stl_normalization, test_stl_repair_ladder,
+               test_mesh_quality_metrics, test_base_planarity, test_texture_coverage):
         fn()
         print(f"ok  {fn.__name__}")
     print("all gate tests passed")

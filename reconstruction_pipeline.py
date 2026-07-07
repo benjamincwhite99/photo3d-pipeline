@@ -175,6 +175,19 @@ def _load_image_bgr(path: Path):
     return img
 
 
+def _record_mesh_quality(ctx: Ctx, stage: str, m, **kw):
+    """Record-only mesh metrics (2026-07-07 audit Phase 0.1) into the stage
+    manifest / quality.json — the section 11 geometry dimension saturates on
+    point count, so these are what eval/ compares instead. Never fails the
+    stage: a metric bug must not cost a paid run."""
+    try:
+        from mesh_metrics import mesh_quality
+        return mesh_quality(m, **kw)
+    except Exception as e:
+        (ctx.d("logs") / f"{stage}.log").open("a").write(f"\nmesh metrics failed: {e}\n")
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # Phase A — Intake (section 2, stages 1-11)
 # --------------------------------------------------------------------------- #
@@ -453,6 +466,11 @@ def run_sfm(ctx: Ctx):
         shutil.copytree(best, sparse / "0")
     registered, n_points = counts[best]
     rate = registered / max(n_images, 1)
+    # How much of the *registered* capture the chosen model actually holds —
+    # a 55/45 split scores the same registration rate as a clean single model
+    # but reconstructs barely half the object (audit Phase 0.5, record-only).
+    registered_all = sum(c[0] for c in counts.values())
+    chosen_share = registered / max(registered_all, 1)
     if len(models) > 1:
         ctx.warn("Your capture split into disconnected pieces; we reconstructed the largest one.")
     if rate < 0.40:
@@ -464,7 +482,8 @@ def run_sfm(ctx: Ctx):
         ctx.warn("Some images couldn't be matched into the scene; parts of the object may be "
                  "missing or soft.")
     return {"outputs": ["sfm/"], "registration_rate": rate, "registered": registered,
-            "n_images": n_images, "n_models": len(models), "sparse_points": n_points}
+            "n_images": n_images, "n_models": len(models),
+            "chosen_model_share": round(chosen_share, 4), "sparse_points": n_points}
 
 
 def run_bundle_adjustment(ctx: Ctx):
@@ -782,8 +801,10 @@ def clean_mesh(ctx: Ctx):
     m.update_faces(m.unique_faces())
     m.remove_unreferenced_vertices()
     m.export(ctx.job_dir / "mesh" / "clean_highpoly.ply")
+    mq = _record_mesh_quality(ctx, "CleanMesh", m)
     return {"outputs": ["mesh/clean_highpoly.ply"], "tris": len(m.faces),
-            "faces_removed": before - len(m.faces)}
+            "faces_removed": before - len(m.faces),
+            **({"mesh_quality": mq} if mq else {})}
 
 
 def _carve_fringe_faces(ctx: Ctx, m):
@@ -917,7 +938,10 @@ def _cut_support_plane(ctx: Ctx, m):
     plane, inliers = pcd.segment_plane(distance_threshold=0.004 * diag,
                                        ransac_n=3, num_iterations=1000)
     if len(inliers) < 0.10 * len(pcd.points):
-        return m  # no dominant support plane in view
+        # No dominant support plane in view — previously a silent skip; the STL
+        # then keeps its as-scanned base and orientation, which the user should know.
+        ctx.warn("No flat support surface was detected; the model's base is left as scanned.")
+        return m, False
     n, d = np.array(plane[:3]), plane[3]
     s = m.triangles_center @ n + d
     if np.median(s) < 0:  # orient so the object sits on the positive side
@@ -932,10 +956,10 @@ def _cut_support_plane(ctx: Ctx, m):
     area = m.area_faces
     if area[drop].sum() > 0.35 * area.sum():
         ctx.warn("Support-surface removal was skipped to avoid deleting the subject.")
-        return m
+        return m, True
     m.update_faces(~drop)
     m.remove_unreferenced_vertices()
-    return m
+    return m, True
 
 
 def remove_artifacts(ctx: Ctx):
@@ -945,8 +969,9 @@ def remove_artifacts(ctx: Ctx):
     # (plain, occlusion-aware, patch-wise, conservative) preceded scrambled
     # textures/distorted geometry after MeshFix, while no-carve runs were clean.
     # Background chunks it targeted need SAM2-quality masks, not more thresholds.
+    plane_found = False
     try:
-        m = _cut_support_plane(ctx, m)
+        m, plane_found = _cut_support_plane(ctx, m)
     except Exception as e:
         (ctx.d("logs") / "RemoveArtifacts.log").open("a").write(f"\nplane cut failed: {e}\n")
     # ponytail: color-based carving disabled — the ring sample includes the
@@ -979,7 +1004,7 @@ def remove_artifacts(ctx: Ctx):
     # GenerateMasks stage — not in MVP; component analysis covers floaters.
     m.export(ctx.job_dir / "mesh" / "object_highpoly.ply")
     return {"outputs": ["mesh/object_highpoly.ply"], "components": len(parts),
-            "tris": len(m.faces)}
+            "tris": len(m.faces), "support_plane_found": plane_found}
 
 
 def fill_holes(ctx: Ctx):
@@ -1012,8 +1037,12 @@ def fill_holes(ctx: Ctx):
     m.export(ctx.job_dir / "mesh" / "filled_highpoly.ply")
     jwrite(ctx.job_dir / "mesh" / "repair_report.json",
            {"boundary_loops_before": n_boundary, "watertight_after": bool(m.is_watertight)})
+    plane_file = ctx.job_dir / "metadata" / "support_plane.json"
+    plane = json.loads(plane_file.read_text())["plane"] if plane_file.exists() else None
+    mq = _record_mesh_quality(ctx, "FillHoles", m, plane=plane)
     return {"outputs": ["mesh/filled_highpoly.ply", "mesh/repair_report.json"],
-            "watertight": bool(m.is_watertight), "taubin_iters": taubin_iters}
+            "watertight": bool(m.is_watertight), "taubin_iters": taubin_iters,
+            **({"mesh_quality": mq} if mq else {})}
 
 
 def _export_tri_target(tm, base: int) -> tuple:
@@ -1126,6 +1155,12 @@ def decimate_mesh(ctx: Ctx):
         p = ctx.job_dir / "mesh" / f"{name}.ply"
         o3d.io.write_triangle_mesh(str(p), mesh)
         out[name] = len(mesh.triangles)
+    mq = _record_mesh_quality(
+        ctx, "DecimateMesh",
+        trimesh.load(ctx.job_dir / "mesh" / "export.ply", process=False),
+        check_self_intersections=True)
+    if mq:
+        out["mesh_quality"] = mq
     return {"outputs": ["mesh/export.ply", "mesh/preview.ply"], **out}
 
 
@@ -1173,11 +1208,17 @@ def _fullres_texture_workspace(ctx: Ctx):
         cam = rec.cameras[img.camera_id]
         prev = rescaled.get(img.camera_id)
         if prev is not None and prev != (ow, oh):
-            return None  # one shared camera, mixed original sizes — don't guess
+            # one shared camera, mixed original sizes — don't guess
+            ctx.warn("Textures were built from reduced-resolution frames (your originals "
+                     "had mixed sizes).")
+            return None
         if prev is None:
             sx, sy = ow / cam.width, oh / cam.height
             if abs(sx - sy) > 0.01 * max(sx, sy):
-                return None  # aspect mismatch — don't guess
+                # aspect mismatch — don't guess
+                ctx.warn("Textures were built from reduced-resolution frames (your originals "
+                         "had mixed aspect ratios).")
+                return None
             if sx > 1.01:  # only rescale cameras that actually gain resolution
                 p = np.asarray(cam.params, dtype=float).copy()
                 p[[0, 2]] *= sx  # fx, cx
@@ -1237,8 +1278,18 @@ def generate_textures(ctx: Ctx):
                     shutil.move(str(f), mesh_dir / f"textured{f.suffix.lower()}"
                                 if f.suffix.lower() in (".obj", ".mtl") else mesh_dir / f.name)
             ctx.texture_mode = "mrf"
+            # Record-only coverage telemetry (audit Phase 0.2): the blotchy-patch
+            # investigation stalled for lack of exactly these numbers.
+            cov = None
+            try:
+                from mesh_metrics import texture_coverage
+                cov = texture_coverage(ctx.job_dir / "mesh" / "textured.obj")
+            except Exception as e:
+                (ctx.d("logs") / "GenerateTextures.log").open("a").write(
+                    f"\ntexture coverage metrics failed: {e}\n")
             return {"outputs": ["mesh/textured.obj"], "mode": "mrf",
-                    "texture_source": tex_source}
+                    "texture_source": tex_source,
+                    **({"coverage": cov} if cov else {})}
         except Exception as e:
             (ctx.d("logs") / "GenerateTextures.log").open("a").write(f"\nfallback: {e}\n")
     _vertex_color_fallback(ctx)
@@ -1406,6 +1457,12 @@ def _export_stl(ctx: Ctx, exports: Path):
         return None, report
     report.update(_print_transform(ctx, m))
     report.update(_printability(m))
+    # _print_transform puts the base at z=0 in every orientation branch, so the
+    # base-planarity band is measured against the z=0 plane here.
+    mq = _record_mesh_quality(ctx, "GenerateExports", m, plane=[0.0, 0.0, 1.0, 0.0],
+                              check_self_intersections=True)
+    if mq:
+        report["mesh_quality"] = mq
     m.export(exports / "model.stl")
     return m, report
 
@@ -1547,6 +1604,9 @@ def generate_quality_report(ctx: Ctx, status: str, error: dict | None):
     jwrite(ctx.job_dir / "reports" / "quality.json", report)
     jwrite(ctx.job_dir / "reports" / "quality_user.json",
            {"status": status, "score": score, "badge": badge, "warnings": ctx.warnings,
+            # Surfaced since the vertex-color fallback shipped a 91->64 texture
+            # regression that only a human eyeball caught (audit Phase 0.5).
+            "texture_mode": ctx.texture_mode,
             "error": (error or {}).get("user_message")})
     jwrite(ctx.job_dir / "reports" / "timing.json", ctx.timings)
     return report
