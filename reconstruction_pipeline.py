@@ -40,6 +40,11 @@ TIERS = {
                     export_tris=300_000, preview_tris=100_000, atlas=2048),
     "full": dict(work_res=1920, max_frames=200, dense_max=1600, poisson_depth=10,
                  export_tris=500_000, preview_tris=150_000, atlas=4096),
+    # STL-quality geometry at preview-intake cost: 100 frames, but dense/meshing
+    # at full-tier settings. Measured 2026-07-03: cm-scale STL waviness is dense
+    # resolution starvation (a data problem), so this is the tier that fixes it.
+    "print": dict(work_res=1920, max_frames=100, dense_max=1600, poisson_depth=10,
+                  export_tris=500_000, preview_tris=150_000, atlas=4096),
 }
 
 # Section 5 progress contributions (mask/splat stages not implemented in MVP).
@@ -277,8 +282,12 @@ def select_best_frames(ctx: Ctx):
     scores = json.loads((ctx.job_dir / "metadata" / "frame_scores.json").read_text())
     names = sorted(scores)
     sharp = np.array([scores[n]["sharpness"] for n in names])
-    # Section 6: relative percentile floor with an absolute floor.
-    floor = max(25.0, float(np.percentile(sharp, 35)))
+    # Section 6: relative percentile floor with an absolute floor. The relative
+    # floor is itself capped at LapVar 100: it exists to shed the soft frames of
+    # blur-prone video, not to delete 35% of a uniformly sharp capture's
+    # coverage (the operator-killed reference capture had median 25 — anything
+    # >=100 is unambiguously sharp).
+    floor = max(25.0, min(float(np.percentile(sharp, 35)), 100.0))
     ok = [n for n in names if scores[n]["sharpness"] >= floor and scores[n]["clip_hi"] < 0.10]
     blur_reject_pct = 1.0 - len(ok) / max(len(names), 1)
     if blur_reject_pct > 0.70:
@@ -557,8 +566,8 @@ def _sam2_refine(predictor, img_rgb, rembg_mask, pad=0.06):
 
 
 def generate_masks(ctx: Ctx):
-    """Per-frame object masks (section 2 stage 12). rembg (u2net) does the
-    per-frame subject localization the spec's MVP always used; when SAM2 is
+    """Per-frame object masks (section 2 stage 12). rembg (isnet-general-use)
+    does the per-frame subject localization the spec's MVP always used; when SAM2 is
     available (checkpoint present, CUDA up) it refines rembg's boundary per
     _sam2_refine, addressing the "blobby rembg masks" complaint the carve
     logic was deliberately never hardened against (see the ponytail comments
@@ -575,7 +584,10 @@ def generate_masks(ctx: Ctx):
 
     ws_images = ctx.job_dir / "dense" / "workspace" / "images"
     masks = ctx.d("masks")
-    session = new_session("u2net")
+    # isnet-general-use: markedly cleaner silhouettes than u2net at similar cost
+    # (a tighter _mask_carve for free); SAM2 (below) refines whichever rembg
+    # model's mask it's given, so the two upgrades stack rather than compete.
+    session = new_session("isnet-general-use")
     sam2 = _sam2_predictor()
     areas, sam2_scores = {}, []
     for f in sorted(ws_images.glob("*.jpg")):
@@ -654,6 +666,18 @@ def _mask_carve(ctx: Ctx, pcd):
     return pcd.select_by_index(np.where(keep)[0]), frac
 
 
+def _poisson_depth_for(spacing: float, diag: float, tier_depth: int) -> int:
+    """Data-adaptive Poisson depth: pick the octree level whose cell size
+    (~diag/2^depth; Poisson cubes the bbox) matches the fused cloud's measured
+    point spacing. A flat tier constant blurs resolved detail when cells are
+    coarser than the points, and chases per-point MVS noise when finer. Clamped
+    to [7, tier+2], hard cap 11 (RAM); degenerate spacing falls back to the tier."""
+    if not spacing or spacing <= 0 or not np.isfinite(spacing) or diag <= 0:
+        return tier_depth
+    depth = int(round(np.log2(diag / spacing)))
+    return int(np.clip(depth, 7, min(11, tier_depth + 2)))
+
+
 def generate_mesh(ctx: Ctx):
     import open3d as o3d
     pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
@@ -674,7 +698,15 @@ def generate_mesh(ctx: Ctx):
         pcd = pcd.crop(o3d.geometry.AxisAlignedBoundingBox(lo - pad, hi + pad))
     if not pcd.has_normals():
         pcd.estimate_normals()
-    depth = ctx.tier["poisson_depth"]
+    # Median NN spacing on a 20k sample (same measurement _carve_background_color
+    # uses) sizes the Poisson octree to the data instead of a tier constant.
+    from scipy.spatial import cKDTree
+    pts = np.asarray(pcd.points)
+    rng = np.random.default_rng(0)
+    sample = pts[rng.choice(len(pts), min(20_000, len(pts)), replace=False)]
+    spacing = float(np.median(cKDTree(pts).query(sample, k=2)[0][:, 1]))
+    diag = float(np.linalg.norm(pcd.get_max_bound() - pcd.get_min_bound()))
+    depth = _poisson_depth_for(spacing, diag, ctx.tier["poisson_depth"])
     if len(pcd.points) > 15_000_000:  # section 8 RAM guard
         depth -= 1
     mesh, dens = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=depth)
@@ -698,7 +730,8 @@ def generate_mesh(ctx: Ctx):
     out = ctx.d("mesh") / "raw_highpoly.ply"
     o3d.io.write_triangle_mesh(str(out), mesh)
     return {"outputs": ["mesh/raw_highpoly.ply"], "tris": len(mesh.triangles),
-            "poisson_depth": depth, "object_point_fraction": carve_frac}
+            "poisson_depth": depth, "point_spacing_frac": spacing / diag if diag else None,
+            "object_point_fraction": carve_frac}
 
 
 def clean_mesh(ctx: Ctx):
@@ -849,6 +882,11 @@ def _cut_support_plane(ctx: Ctx, m):
     s = m.triangles_center @ n + d
     if np.median(s) < 0:  # orient so the object sits on the positive side
         n, d, s = -n, -d, -s
+    # Persist the oriented plane: GenerateExports uses it to put the STL
+    # base-down (+Z up) for slicers.
+    jwrite(ctx.job_dir / "metadata" / "support_plane.json",
+           {"plane": [float(n[0]), float(n[1]), float(n[2]), float(d)],
+            "inlier_frac": len(inliers) / len(pcd.points)})
     mdiag = float(np.linalg.norm(m.extents))
     drop = s < 0.005 * mdiag
     area = m.area_faces
@@ -1236,6 +1274,102 @@ def render_turntable(ctx: Ctx):
     return {"outputs": ["preview/turntable.png"]}
 
 
+def _minimal_rotation_to_z(n):
+    """4x4 minimal (Rodrigues) rotation taking unit vector n to +Z — minimal so
+    no arbitrary twist about Z distorts the axis-aligned footprint."""
+    z = np.array([0.0, 0.0, 1.0])
+    v, c = np.cross(n, z), float(n @ z)
+    s = np.linalg.norm(v)
+    T = np.eye(4)
+    if s < 1e-12:
+        if c < 0:  # antiparallel: flip about x
+            T[1, 1] = T[2, 2] = -1.0
+        return T
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    T[:3, :3] = np.eye(3) + vx + vx @ vx * ((1 - c) / s ** 2)
+    return T
+
+
+def _print_transform(ctx: Ctx, m) -> dict:
+    """Slicer-ready placement: support-plane normal -> +Z (when RemoveArtifacts
+    found one), longest dimension -> target_size_mm, centered in XY, base at
+    z=0. Deterministic normalization, not metric scale — SfM scale from
+    video/photos is arbitrary; true metric scale (EXIF focal / marker) is a
+    roadmap item. Mutates m; returns the transform record for the report."""
+    orientation = "as-scanned"
+    plane_file = ctx.job_dir / "metadata" / "support_plane.json"
+    if plane_file.exists():
+        n = np.array(json.loads(plane_file.read_text())["plane"][:3], dtype=float)
+        n /= np.linalg.norm(n)
+        m.apply_transform(_minimal_rotation_to_z(n))
+        orientation = "support-plane"
+    target = float(ctx.params.get("target_size_mm") or 100.0)
+    scale = target / float(max(m.extents))
+    m.apply_scale(scale)
+    lo, hi = m.bounds
+    m.apply_translation([-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]])
+    return {"orientation": orientation, "scale_to_mm": scale,
+            "target_size_mm": target,
+            "dims_mm": [round(float(x), 2) for x in m.extents]}
+
+
+def _printability(m) -> dict:
+    """Slicer-facing verification beyond is_watertight (which misses
+    self-intersections and stray shells)."""
+    rep = {"watertight": bool(m.is_watertight),
+           "winding_consistent": bool(m.is_winding_consistent),
+           "components": int(m.body_count),
+           "volume_mm3": round(float(m.volume), 1)}
+    # ponytail: open3d is_self_intersecting is O(n^2) — only affordable below
+    # ~150k tris; larger exports record "unchecked". Upgrade path: BVH pair test.
+    if len(m.faces) <= 150_000:
+        try:
+            import open3d as o3d
+            o = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(m.vertices),
+                                          o3d.utility.Vector3iVector(m.faces))
+            rep["self_intersecting"] = bool(o.is_self_intersecting())
+        except Exception:
+            rep["self_intersecting"] = "unchecked"
+    else:
+        rep["self_intersecting"] = "unchecked"
+    return rep
+
+
+def _export_stl(ctx: Ctx, exports: Path):
+    """STL gate: cleanup + repair ladder (trimesh fill_holes, then the same
+    guarded MeshFix pattern as the FillHoles stage) + print normalization.
+    Fails closed — returns (None, report) rather than ship a broken STL."""
+    import trimesh
+    m = trimesh.load(ctx.job_dir / "mesh" / "export.ply", process=False)
+    faces_before = len(m.faces)
+    m.update_faces(m.nondegenerate_faces())
+    m.update_faces(m.unique_faces())
+    m.remove_unreferenced_vertices()
+    degen_removed = faces_before - len(m.faces)
+    if not m.is_watertight:
+        trimesh.repair.fill_holes(m)
+    if not m.is_watertight:
+        try:
+            import pymeshfix
+            mf = pymeshfix.MeshFix(m.vertices.copy(), m.faces.copy())
+            mf.repair()
+            m2 = trimesh.Trimesh(mf.points, mf.faces)
+            if m2.area >= 0.80 * m.area and len(m2.faces) >= 0.5 * len(m.faces):
+                m = m2
+        except Exception as e:
+            (ctx.d("logs") / "GenerateExports.log").open("a").write(f"\nmeshfix: {e}\n")
+    trimesh.repair.fix_normals(m)
+    report = {"degenerate_faces_removed": degen_removed}
+    if not (m.is_watertight and m.is_winding_consistent):
+        report.update({"watertight": bool(m.is_watertight),
+                       "winding_consistent": bool(m.is_winding_consistent)})
+        return None, report
+    report.update(_print_transform(ctx, m))
+    report.update(_printability(m))
+    m.export(exports / "model.stl")
+    return m, report
+
+
 def generate_exports(ctx: Ctx):
     """Per-format fan-out; single-format failure = badge, not job failure (section 13)."""
     import trimesh
@@ -1267,13 +1401,10 @@ def generate_exports(ctx: Ctx):
     except Exception as e:
         status["obj"] = f"failed: {e}"
 
-    try:  # STL with watertight gate + one repair round (section 8) — never ship broken
-        m = trimesh.load(ctx.job_dir / "mesh" / "export.ply", process=False)
-        if not m.is_watertight:
-            trimesh.repair.fill_holes(m)
-            trimesh.repair.fix_normals(m)
-        if m.is_watertight and m.is_winding_consistent:
-            m.export(exports / "model.stl")
+    printability = {}
+    try:  # STL: repair ladder + print normalization (section 8) — never ship broken
+        m, printability = _export_stl(ctx, exports)
+        if m is not None:
             status["stl"] = "ok"
         else:
             status["stl"] = "unavailable: this scan isn't sealed enough for 3D printing (E602)"
@@ -1293,11 +1424,12 @@ def generate_exports(ctx: Ctx):
     # ponytail: FBX/USDZ need Blender-headless / OpenUSD toolchains (section 13) —
     # badge as unavailable; add on first user request, generated from mesh/export.ply.
     status["fbx"] = status["usdz"] = "not implemented in MVP"
-    jwrite(exports / "export_manifest.json", status)
+    jwrite(exports / "export_manifest.json",
+           {**status, "printability": printability})
     for fmt, s in status.items():
         if s != "ok" and "not implemented" not in s:
             ctx.warn(f"{fmt.upper()} export: {s}")
-    return {"outputs": ["exports/"], "formats": status}
+    return {"outputs": ["exports/"], "formats": status, "printability": printability}
 
 
 def package_results(ctx: Ctx):
@@ -1525,9 +1657,11 @@ if __name__ == "__main__":
     ap.add_argument("--surface", default="auto", choices=["auto", "smooth", "detailed"],
                     help="smooth: heavy Taubin + no detail transfer (leather/plastic); "
                          "detailed/auto: current behavior")
+    ap.add_argument("--target-size-mm", type=float, default=100.0,
+                    help="STL print normalization: longest dimension in mm")
     a = ap.parse_args()
     jd = Path(a.job_dir)
     (jd / "raw").mkdir(parents=True, exist_ok=True)
     src = Path(a.input)
     shutil.copy2(src, jd / "raw" / src.name)
-    run_job(jd, {"tier": a.tier, "surface": a.surface})
+    run_job(jd, {"tier": a.tier, "surface": a.surface, "target_size_mm": a.target_size_mm})

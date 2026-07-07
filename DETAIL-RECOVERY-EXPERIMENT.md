@@ -248,7 +248,7 @@ bottleneck). Candidates beyond the original table, in rough order of promise:
 
 | Model | Why | Check first |
 |---|---|---|
-| **Apple Depth Pro** | Sharp metric depth with boundary-accurate output — built for exactly the "crisp fine structure" regime DA-V2 blurs away | License (Apple's release terms), inference cost |
+| **Apple Depth Pro** | ~~Sharp metric depth with boundary-accurate output~~ **TESTED same night (parallel session) — same flatline as DA-V2: ~21% displaced, no convergence 10→50→100 views. See `DEPTH-PRO-BENCHMARK-2026-07-03.md`.** | — |
 | **Marigold / Marigold-LCM** | Diffusion-grade fine detail, already in the original table; LCM variant cuts the diffusion cost | SD-checkpoint license lineage, per-image cost at 50-image scale |
 | **StableNormal** | Normals are where fine relief actually lives; a normals→displacement integration step over the mesh graph would slot into the same fusion code | License + the integration step is new code |
 | **GeoWizard** | Joint depth+normals in one pass | Same |
@@ -262,3 +262,13 @@ beat: vote rejection ≪ 73%, and 10→50 views should *increase* agreed coverag
 signal is real. Regenerate everything with the commands at the top of each script; the
 demo STLs and heatmaps live in the session scratchpad (ephemeral) — regenerate rather
 than hunt for them.
+
+**Update, later 2026-07-03:** a parallel session benchmarked **Apple Depth Pro** on
+Modal against the same phoenix data (`DEPTH-PRO-BENCHMARK-2026-07-03.md`,
+`depth_pro_benchmark_modal.py`). Same signature as DA-V2-Small: displaced fraction flat
+(~21%) from 10 → 50 → 100 views with rejection worsening — correlated monocular bias,
+not emerging detail. Two independent models from different families now show the same
+non-convergence, which strengthens the conclusion that **per-view monocular depth is the
+wrong signal class** for sub-MVS detail on this domain. If a third attempt happens, go
+normals-space (StableNormal-class) or multi-view-aware models, not another monocular
+depth network.

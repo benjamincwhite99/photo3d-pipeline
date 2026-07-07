@@ -17,3 +17,5 @@ DensifyPointCloud-*.log
 ReconstructMesh-*.log
 RefineMesh-*.log
 InterfaceCOLMAP-*.log
+.venv-*/
+experiments/detail-recovery/out/
