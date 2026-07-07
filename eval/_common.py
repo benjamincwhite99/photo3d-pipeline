@@ -83,7 +83,9 @@ def chamfer_permille(mesh_a, mesh_b, n=60_000, seed=0):
 
 
 def run_pipeline(input_path: Path, job_dir: Path, tier: str, surface: str,
-                 python_bin: Path, log_path: Path) -> int:
+                 python_bin: Path, log_path: Path, dense_profile="default",
+                 sam2_carve_profile="off", base_cap="off",
+                 coverage_selection="off") -> int:
     """Invoke the pipeline exactly the way gui/server.py does: fresh
     subprocess, script from this repo, jobs/env under ~/photo3d-pipeline."""
     import os
@@ -94,7 +96,11 @@ def run_pipeline(input_path: Path, job_dir: Path, tier: str, surface: str,
         env["PATH"] = f"{openmvs}:{env.get('PATH', '')}"
     cmd = [str(python_bin), str(REPO / "reconstruction_pipeline.py"),
            "--input", str(input_path), "--job-dir", str(job_dir),
-           "--tier", tier, "--surface", surface]
+           "--tier", tier, "--surface", surface,
+           "--dense-profile", dense_profile,
+           "--sam2-carve-profile", sam2_carve_profile,
+           "--base-cap", base_cap,
+           "--coverage-selection", coverage_selection]
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "w") as lf:
         return subprocess.run(cmd, cwd=str(Path.home() / "photo3d-pipeline"),

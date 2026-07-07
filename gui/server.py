@@ -90,11 +90,12 @@ LINE_RE = re.compile(r"^\[\s*([\d.]+)%\]\s+(.*)$")
 
 
 class Job:
-    def __init__(self, job_id, tier, surface, input_path):
+    def __init__(self, job_id, tier, surface, input_path, profiles=None):
         self.id = job_id
         self.tier = tier
         self.surface = surface
         self.input_path = input_path
+        self.profiles = profiles or {}
         self.lines = []
         self.pct = 0.0
         self.stage = ""
@@ -140,6 +141,7 @@ def job_snapshot(job: Job) -> dict:
         eta = elapsed * (100 - job.pct) / job.pct
     return {
         "id": job.id, "tier": job.tier, "surface": job.surface,
+        "profiles": job.profiles,
         "pct": job.pct, "stage": job.stage, "stage_label": job.stage_label,
         "status": job.status, "error": job.error,
         "elapsed_s": elapsed, "eta_s": eta,
@@ -168,7 +170,11 @@ def run_job_process(job: Job):
     cmd = [str(PIPELINE_PYTHON), str(PIPELINE_SCRIPT),
            "--input", str(job.input_path),
            "--job-dir", f"jobs/{job.id}",
-           "--tier", job.tier, "--surface", job.surface]
+           "--tier", job.tier, "--surface", job.surface,
+           "--dense-profile", job.profiles.get("dense_profile", "default"),
+           "--sam2-carve-profile", job.profiles.get("sam2_carve_profile", "off"),
+           "--base-cap", job.profiles.get("base_cap", "off"),
+           "--coverage-selection", job.profiles.get("coverage_selection", "off")]
     env = {**os.environ, "PATH": f"{OPENMVS_BIN}:{os.environ.get('PATH', '')}"}
     try:
         proc = subprocess.Popen(cmd, cwd=str(REPO_DIR), stdout=subprocess.PIPE,
@@ -213,6 +219,10 @@ def config():
     p = live_pipeline()
     return jsonify(
         tiers=p.TIERS,
+        dense_profiles=p.DENSE_PROFILES,
+        sam2_carve_profiles=p.SAM2_CARVE_PROFILES,
+        base_cap_modes=sorted(p.BASE_CAP_MODES),
+        coverage_selection_modes=sorted(p.COVERAGE_SELECTION_MODES),
         surface_options=[
             {"value": "auto", "label": "Auto", "help": "current default behavior"},
             {"value": "smooth", "label": "Smooth",
@@ -291,12 +301,27 @@ def create_job():
     upload_id = data.get("upload_id", "")
     tier = data.get("tier", "preview")
     surface = data.get("surface", "auto")
+    profiles = {
+        "dense_profile": data.get("dense_profile", "default"),
+        "sam2_carve_profile": data.get("sam2_carve_profile", "off"),
+        "base_cap": data.get("base_cap", "off"),
+        "coverage_selection": data.get("coverage_selection", "off"),
+    }
     name = (data.get("name") or "").strip()
 
-    if tier not in live_pipeline().TIERS:
+    p = live_pipeline()
+    if tier not in p.TIERS:
         return jsonify(error=f"Unknown tier '{tier}'."), 400
     if surface not in ("auto", "smooth", "detailed"):
         return jsonify(error=f"Unknown surface mode '{surface}'."), 400
+    if profiles["dense_profile"] not in p.DENSE_PROFILES:
+        return jsonify(error=f"Unknown dense profile '{profiles['dense_profile']}'."), 400
+    if profiles["sam2_carve_profile"] not in p.SAM2_CARVE_PROFILES:
+        return jsonify(error=f"Unknown SAM2 carve profile '{profiles['sam2_carve_profile']}'."), 400
+    if profiles["base_cap"] not in p.BASE_CAP_MODES:
+        return jsonify(error=f"Unknown base cap mode '{profiles['base_cap']}'."), 400
+    if profiles["coverage_selection"] not in p.COVERAGE_SELECTION_MODES:
+        return jsonify(error=f"Unknown coverage selection mode '{profiles['coverage_selection']}'."), 400
 
     updir = (UPLOADS_DIR / upload_id).resolve()
     if not updir.is_dir():
@@ -309,7 +334,7 @@ def create_job():
     with JOBS_LOCK:
         if job_id in JOBS and JOBS[job_id].status == "running":
             return jsonify(error=f"Job '{job_id}' is already running."), 409
-        job = Job(job_id, tier, surface, input_path)
+        job = Job(job_id, tier, surface, input_path, profiles)
         JOBS[job_id] = job
     threading.Thread(target=run_job_process, args=(job,), daemon=True).start()
     return jsonify(id=job_id)

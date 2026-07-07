@@ -149,7 +149,9 @@ def _pack_folder(folder: Path) -> bytes:
 
 @app.local_entrypoint()
 def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "auto",
-         target_size_mm: float = 100.0):
+         target_size_mm: float = 100.0, dense_profile: str = "default",
+         sam2_carve_profile: str = "off", base_cap: str = "off",
+         coverage_selection: str = "off"):
     src = Path(input).expanduser()
     if not src.exists():
         raise SystemExit(f"Input not found: {src}")
@@ -167,7 +169,11 @@ def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "au
     print(f"Job {job_id}: uploading {filename} ({len(data)/2**20:.1f} MB), tier={tier}")
     result = process_job.remote(job_id, filename, data,
                                 {"tier": tier, "surface": surface,
-                                 "target_size_mm": target_size_mm})
+                                 "target_size_mm": target_size_mm,
+                                 "dense_profile": dense_profile,
+                                 "sam2_carve_profile": sam2_carve_profile,
+                                 "base_cap": base_cap,
+                                 "coverage_selection": coverage_selection})
 
     out_dir = Path("outputs") / job_id
     for rel, blob in result["files"].items():

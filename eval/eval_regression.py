@@ -57,6 +57,10 @@ def main():
     ap.add_argument("--reason", help="required with --rebaseline")
     ap.add_argument("--jobs-root", default=str(Path.home() / "photo3d-pipeline" / "jobs" / "eval"))
     ap.add_argument("--python", default=str(default_python()))
+    ap.add_argument("--dense-profile", default="default")
+    ap.add_argument("--sam2-carve-profile", default="off")
+    ap.add_argument("--base-cap", default="off")
+    ap.add_argument("--coverage-selection", default="off")
     a = ap.parse_args()
     if a.rebaseline and not a.reason:
         ap.error("--rebaseline requires --reason (who/why the baseline moved)")
@@ -76,7 +80,11 @@ def main():
         print(f"== {name}: running {ref['input']} tier={ref['tier']} -> {jd}")
         t0 = time.time()
         rc = run_pipeline(src, jd, ref["tier"], ref.get("surface", "auto"),
-                          Path(a.python), jd / "eval_run.log")
+                          Path(a.python), jd / "eval_run.log",
+                          dense_profile=a.dense_profile,
+                          sam2_carve_profile=a.sam2_carve_profile,
+                          base_cap=a.base_cap,
+                          coverage_selection=a.coverage_selection)
         print(f"   rc={rc} in {time.time() - t0:.0f}s")
         if rc != 0:
             print(f"   FAIL: pipeline exited {rc} — see {jd / 'eval_run.log'}")

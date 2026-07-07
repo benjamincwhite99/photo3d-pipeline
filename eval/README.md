@@ -51,6 +51,20 @@ $PY eval/eval_compare.py ~/photo3d-pipeline/jobs/eval/phoenix-preview-r0 \
 Deltas are flagged `SIGNIFICANT` only beyond 1.5× spread — a delta inside the
 envelope is noise, not a win.
 
+Phase 2 experiment runs are launched by passing one profile at a time, for example:
+
+```bash
+$PY eval/eval_run.py --input IMG_1901.MOV --name phoenix-preview-pm-detail \
+    --tier preview -n 1 --dense-profile patchmatch_detail
+```
+
+Available profile flags mirror `reconstruction_pipeline.py`: `--dense-profile`,
+`--sam2-carve-profile`, `--base-cap`, and `--coverage-selection`. Defaults preserve
+the current production path.
+
+Before testing `--base-cap auto`, verify the worker environment can import
+`manifold3d`; otherwise the run will warn and fall back to the current repair path.
+
 **5. Intentional improvements move the baseline explicitly:**
 
 ```bash

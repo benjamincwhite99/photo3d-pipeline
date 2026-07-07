@@ -17,9 +17,9 @@ import numpy as np
 from PIL import Image
 
 from reconstruction_pipeline import (
-    Ctx, StageError, _drop_small_patches, _export_stl, _export_tri_target,
+    Ctx, DENSE_PROFILES, StageError, _drop_small_patches, _export_stl, _export_tri_target,
     _depth_map_stats, _poisson_depth_for, _print_transform, _transfer_highpoly_detail,
-    _validate_depth_maps,
+    _profile_flags, _validate_depth_maps,
     generate_quality_report, jwrite, select_best_frames,
 )
 
@@ -166,6 +166,35 @@ def test_score_v2_sees_mesh_and_texture_quality():
         assert report["score"] < report["score_v1"], report
         assert report["dimensions"]["geometry"] < 1.0, report["dimensions"]
         assert report["dimensions"]["texture"] < 1.0, report["dimensions"]
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
+
+
+def test_phase2_profiles_are_default_safe_and_recorded():
+    assert _profile_flags(DENSE_PROFILES["default"], "patch_match") == ""
+    assert _profile_flags(DENSE_PROFILES["default"], "fusion") == ""
+    assert "--PatchMatchStereo.window_radius" in \
+        _profile_flags(DENSE_PROFILES["patchmatch_detail"], "patch_match")
+
+    job = Path(tempfile.mkdtemp(prefix="profiles_"))
+    try:
+        ctx = Ctx(job, {"tier": "preview", "dense_profile": "patchmatch_detail",
+                        "sam2_carve_profile": "sam2_tight",
+                        "base_cap": "auto", "coverage_selection": "flow_bins"})
+        ctx.input_type = "video"
+        ctx.texture_mode = "mrf"
+        ctx.metrics = {
+            "ScoreImages": {"median_sharpness": 150},
+            "SelectBestFrames": {"kept": 100},
+            "RunSfM": {"registration_rate": 1.0},
+            "RunBundleAdjustment": {"mean_reprojection_error_px": 0.5},
+            "FuseDepthMaps": {"points": 700_000},
+        }
+        report = generate_quality_report(ctx, "complete", None)
+        assert report["profiles"]["dense_profile"] == "patchmatch_detail", report
+        assert report["profiles"]["sam2_carve_profile"] == "sam2_tight", report
+        assert report["profiles"]["base_cap"] == "auto", report
+        assert report["profiles"]["coverage_selection"] == "flow_bins", report
     finally:
         shutil.rmtree(job, ignore_errors=True)
 
@@ -452,6 +481,7 @@ if __name__ == "__main__":
                test_e201_blur_reject, test_phash_dedup_and_e202,
                test_cap_thinning, test_clip_hi_rejected, test_reference_scores,
                test_score_v2_sees_mesh_and_texture_quality,
+               test_phase2_profiles_are_default_safe_and_recorded,
                test_drop_small_patches, test_adaptive_export_target,
                test_detail_transfer, test_coherence_gate, test_poisson_depth_chooser,
                test_depth_map_validation, test_stl_normalization, test_stl_repair_ladder,

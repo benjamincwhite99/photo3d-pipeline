@@ -1,0 +1,231 @@
+# Photo3D Pipeline — Expert Repository Audit & Improvement Roadmap
+
+## Context
+
+Ben asked for a lead-architect-level audit of the photo3d-pipeline repo (photo/video → textured 3D model → STL, serving fotoscraft.com from a local RTX 5070 Ti WSL2 worker). The goal is **not** a redesign: it is to understand the existing system, honor months of documented design work, reconcile docs vs. code, surface undocumented weaknesses, and produce a phased execution roadmap that maximizes reconstruction/geometry/STL quality while keeping the pipeline commercially viable. Priorities in order: reconstruction quality > geometric accuracy > cleaner meshes > topology > STL fidelity > run-to-run consistency > texture > speed (speed only when quality-neutral). This document is the deliverable; no code was changed. Sources: full read of all 12 markdown docs, `reconstruction_pipeline.py` (~1700 lines, all 23 stages), `pipeline_modal.py`, `gui/server.py`, `test_gates.py`, experiments, launchers, and real job artifacts in `outputs/`.
+
+---
+
+## 1. Repository understanding
+
+**What it is**: a 23-stage sequential reconstruction pipeline (`reconstruction_pipeline.py`) with per-stage JSON manifests enabling resume/caching, a degradation-ladder retry (halve dense resolution / Poisson depth −1, max 2 attempts), quality gates, and a composite 0–100 quality score. Two deployments share one code path: the local WSL2 worker (production, driven by `gui/server.py` Flask API + ngrok + Supabase proxy) and Modal L4 (`pipeline_modal.py`, which **imports `run_job`** from the main file — no algorithmic drift, only environment differences: SAM2 checkpoint and OpenMVS availability).
+
+**Stack**: ffmpeg adaptive-fps extraction → LapVar/Tenengrad/pHash frame scoring & selection → COLMAP SIFT-GPU + sequential(video)/exhaustive(photos) matching + incremental mapper → bundle_adjuster → patch_match_stereo (geom consistency, **all params at defaults**) → stereo_fusion → rembg(isnet)+SAM2 masks (local only) → mask-visibility point carving → Open3D screened Poisson with adaptive depth `clip(log2(diag/median_spacing), 7, min(11, tier+2))` → support-plane RANSAC cut + connected-component keep → trimesh/pymeshfix hole fill + Taubin(8) → quadric decimation with Track-B detail transfer (raycast nearest + 1-ring coherence gate, cap 0.005·diag) → OpenMVS TextureMesh MRF at original resolution (vertex-color fallback) → GLB/OBJ/STL/PLY exports. STL path: repair ladder → watertight+winding gate → print transform (support plane→+Z, longest dim→100 mm, base z=0) → printability manifest.
+
+**Tiers** (reconstruction_pipeline.py:38-48): preview (work 1600 / dense 1000 / ≤100 frames / Poisson 9), full (1920/1600/≤200/10), print (1920/1600/≤100/10 — "STL geometry at preview intake cost"; cm-scale STL waviness was diagnosed as dense-resolution starvation, a data problem).
+
+**State of play**: reference jobs phoenix 91/100, sneaker 100/100; MVP built 07-01/02, hardened 07-02 (pinned runtime, original-res texturing +42% texel density), STL quality work 07-03 (adaptive decimation + detail transfer), local port + SAM2 07-04, print tier + printability 07-05, live fotoscraft integration 07-06. Dense reconstruction is **84% of uncached wall time** (1147 s of 1360 s preview run).
+
+**Closed research (do not revisit)**: monocular-depth STL displacement was killed twice with clean methodology (DA-V2-Small: required signal 1.5–3‰ of diag vs. 37–167‰ noise floor; Apple Depth Pro: displaced fraction flat ~21% from 10→100 views, vote rejection worsening — view-correlated bias, wrong signal class). Only normals-space → GLB normal-map baking remains open, explicitly never for STL geometry. The documented promotion bar in DEPTH-PRO-BENCHMARK-2026-07-03.md stands.
+
+## 2. Architecture review
+
+**Strengths worth preserving** (do not disturb): single-source pipeline shared by local and Modal; manifest-per-stage resume with dirty-flag invalidation (survived COLMAP flag changes, OpenMVS rebuilds, container preemptions); pinned runtime + environment provenance in quality.json (born from a real bisection failure); conservative, guarded mesh operations (all-or-nothing carving, over-removal guards, repair-ladder-then-badge STL gating); `test_gates.py` synthetic regression suite; frank error taxonomy (E1xx–E9xx) with capture-language user messages.
+
+**Structural findings**:
+- **Orchestration gap**: design doc §4 specifies a SQLite WAL orchestrator with cpu/cpu-heavy/gpu resource lanes. It was never built. The de-facto orchestrator is `gui/server.py`'s thread-per-job (`threading.Thread(...daemon=True)` at server.py:314): no queue, no GPU serialization, in-memory job dict lost on restart (an orphaned job from exactly this was found in `outputs/job-20260706-225045` — no reports/, confirmed 07-06 incident).
+- **Measurement gap (the load-bearing one)**: the quality score's geometry dimension is `_lin(fused_points, 15k, 500k)` (reconstruction_pipeline.py:1530) and texture is a 3-value enum {mrf 1.0, vertex 0.7, none 0.5}. Both saturate on any decent capture — phoenix scores 91 with alignment/geometry/texture all pinned at 1.0 despite a ragged base and blotchy textures. **No improvement or regression in mesh quality can move the score.** There is also zero run-to-run consistency tracking (same input produced 15,610 vs 17,749 sparse points across runs; nothing measures or bounds this).
+- **Silent-degradation surface**: vertex-color texture fallback is near-silent (the historical 91→64 regression shipped this way); mixed-aspect full-res texturing silently falls back to work-res; bottomless objects silently skip the plane cut; multi-model SfM splits pick the largest model blindly.
+- **No unnecessary complexity found**: stage boundaries map 1:1 to the design doc §5 graph; the experiments directory is cleanly isolated; duplication between Modal and local is limited to environment setup, not logic. The architecture is sound — the gaps are instrumentation, orchestration, and untuned parameters, not structure.
+
+## 3. Current pipeline diagram
+
+```
+upload (video/photos/zip)
+  │ ValidateInput ─ E101/E102 gates, ffprobe, zip expand
+  │ ExtractVideoFrames ─ fps = clip(300/dur, 1, 6), qscale 2
+  │ ScoreImages ─ LapVar, Tenengrad, clip%, pHash, ORB @1280px
+  │ SelectBestFrames ─ GATE 1: floor max(25,min(p35,100)), clip_hi>0.10,
+  │                    pHash<6 dedup, thin to tier cap  [E201/E202]
+  │ NormalizeImages ─ resize to work_res, EXIF prior (best-effort)
+  ├─ RunSfM ─ COLMAP SIFT-GPU + seq(10)/exhaustive + incremental mapper [E301/E302]
+  │ RunBundleAdjustment ─ bundle_adjuster + model_analyzer [E303 >4px]
+  │ GenerateSparseCloud ─ GATE 2: ≥1k points [E304]
+  ├─ RunDenseReconstruction ─ undistort @work_res, patch_match_stereo
+  │      @dense_max, geom_consistency  [E401]  ← 84% of wall time
+  │ GenerateMasks (non-fatal) ─ rembg isnet → SAM2 box-refine (local only)
+  │ FuseDepthMaps ─ stereo_fusion geometric [E402 <15k pts]
+  ├─ GenerateMesh ─ mask-visibility carve → outlier removal → adaptive
+  │      Poisson d7–11 → density trim (uncarved only) → AABB crop
+  │ CleanMesh ─ degenerate/duplicate faces
+  │ RemoveArtifacts ─ RANSAC support plane cut + CC keep (>2% area, ≥60% guard)
+  │ FillHoles ─ trimesh → pymeshfix(0.18.1) fallback → Taubin 8 (20 smooth)
+  │ DecimateMesh ─ quadric to base·(1+2·detail_frac) + Track-B detail transfer
+  ├─ GenerateTextures ─ full-res workspace → InterfaceCOLMAP → TextureMesh MRF
+  │      (fallback: vertex color — near-silent)
+  │ GenerateTextureAtlas (non-fatal) ─ downscale only, no re-bake
+  ├─ GeneratePreviewGLB (non-fatal, 25MB cap) / RenderTurntable (non-fatal)
+  │ GenerateExports ─ GLB HQ, OBJ zip, STL (repair→watertight gate→print
+  │      transform→printability manifest), PLY ≤10M
+  │ PackageResults ─ all_formats.zip + SHA256 manifest
+  └─ GenerateQualityReport ─ Q = 100·Π clamp[0.5,1](capture, alignment,
+         geometry=fused-point-count, texture=mode-enum)
+```
+
+## 4. Weakness analysis (undocumented findings, beyond the owner's backlog)
+
+**Quality-blindness (highest severity)**
+1. Geometry/texture score dims saturate → all planned geometry work is unmeasurable by the current score (verified :1522-1535).
+2. No end-to-end regression harness: `test_gates.py` is synthetic-only; phoenix/sneaker comparisons are manual eyeballing of quality.json.
+3. No run-to-run consistency measurement (priority 6 in the brief) despite observed sparse-point variance of ~14%.
+
+**Validation holes**
+4. E401 counts depth-map files only — no degenerate/empty depth-map detection before fusion.
+5. Multi-model SfM split: largest model chosen with no coverage share check.
+6. E303 reprojection gate at 4.0 px is loose (warning at 1.5 px; commercial-grade is <1 px — phoenix achieves 0.69 px).
+7. Sharpness = raw Laplacian variance, unnormalized for exposure/content — device-dependent frame selection.
+8. Self-intersection check silently skipped above 150k tris (:1365) — exactly the export sizes that matter.
+9. No wall-thickness / min-feature / overhang analysis for print (backlog item, confirmed absent in code).
+
+**Silent degradation**
+10. Vertex-color fallback near-silent (historical 91→64 class); `texture_mode` recorded but not surfaced.
+11. Mixed-aspect originals silently disable full-res texturing (:1175-1180); bottomless objects silently skip plane cut.
+
+**Operations (commercial viability)**
+12. No job queue: concurrent POSTs collide on GPU; no cancel/retry API despite manifest-resume existing underneath.
+13. In-memory job state: restart orphans jobs (observed 07-06).
+14. `WORKER_API_KEY` optional — unset means the ngrok-exposed API is fully open; no fail-closed startup check.
+15. No upload/job retention → unbounded disk growth; hardcoded machine constants (/home/ben, Ubuntu-24.04, ngrok domain, Windows outputs path, /opt/openmvs); `shell=True` in `sh()`.
+
+## 5. Missing opportunities (vs. owner's documented backlog)
+
+The owner's backlog (SESSION-NOTES-2026-07-05 deferred list, NEXT-SESSION.md, design doc §18) already covers: CUDA RefineMesh, SAM2-gated carving re-measure, metric scale, thickness analysis, coverage-aware selection, GLOMAP, PatchMatch tuning, xatlas+normal maps, speed pass, BVH self-intersection, texture coverage tracking, base capping, GPU concurrency measurement, poller unknown-status. Genuinely missing from all docs:
+- **Eval/regression harness with pinned baselines + variance envelope** — the enabler for everything above.
+- **Quality score v2** — fold mesh integrity / surface fidelity / texture coverage into the score so it discriminates again.
+- **Degenerate depth-map validation; multi-model coverage gate; sharpness normalization** (items 4–7 above).
+- **Consistency as a release gate** — inter-run chamfer/Hausdorff on reference captures.
+- **manifold3d plane-clip** as the concrete fix for the parked ragged-base problem (docs identified "proper mesh boolean" as the path; no library was chosen).
+
+## 6. Conflicting implementations & doc drift
+
+| Claim in docs | Reality in code | Action |
+|---|---|---|
+| README: textures from working-res frames | Original-res texturing shipped 07-02 (+42% texels) | Update README |
+| README: tiers = preview/full | `print` tier shipped 07-05 (:46) | Update README |
+| Design doc: preview = 1080p | Code: preview work_res=1600 (:39) | Update doc |
+| Design doc §4: SQLite orchestrator + lanes | Never built; GUI thread-per-job is de-facto | Build (Track H1) |
+| Docs imply Modal/local code drift | `pipeline_modal.py` imports `run_job` — env drift only (SAM2, OpenMVS) | Correct the narrative |
+| README lists detail-recovery on roadmap | Killed twice, conclusively | Mark closed in README |
+| GLOMAP/OpenMVS-Densify framed as options | Only incremental mapper + COLMAP PatchMatch wired | Roadmap items 3.4 / non-goal |
+| WORKER-SETUP.md bootstrap | Stale; WORKER-PORT-LOG.md is authoritative | Merge/annotate |
+| Delaunay fallback for thin structures "built" | Not activated anywhere | Explicit backlog, low priority |
+| Uncommitted: server.py localhost auth bypass + gui/README | Working tree only | Commit (Track H0) |
+
+## 7. Technical debt report
+
+- **Parked-with-known-path**: ragged base (needs boolean clip), blotchy textures (needs coverage data), face-level carving (needs SAM2-era re-measurement), E203/optical-flow + pass-2 re-decode (`ponytail:` markers :255, :359).
+- **Fragile couplings**: pymeshfix pinned 0.18.1 (breaks otherwise); OpenMVS relative-path `-i/-w` concatenation gotcha (caused the 91→64 bug); progress parsed by regex from stdout; COLMAP depth-map binary format coupling if 1.2 lands.
+- **Magic numbers without provenance**: mask dilation `max(9,(max(h,w)//50)|1)`, RANSAC 0.004·diag/1000 iter, detail cap 0.005·diag, clip_hi 0.10, pHash 6. Roadmap turns the load-bearing ones into measured per-tier profiles (2.1) rather than re-guessing.
+- **Dead/experimental code**: `experiments/detail-recovery/` is isolated and safe; stage2 displacer explicitly non-integrated. Keep as research record, no action.
+- **Unpushed/uncommitted**: server.py + gui/README diffs; NEXT-SESSION notes a WSL-side clone behind history. Reconcile in H0.
+
+---
+
+## 8. Prioritized improvement roadmap
+
+Rule inherited from the audit: **measurement is the gate for every phase** — the score cannot see mesh quality, variance is uncharacterized, and the two historical regression classes were human-caught. Phase 0 is strictly additive/record-only and therefore safe to ship to production immediately. Every phase leaves `main` shippable and `test_gates.py` green.
+
+### Phase 0 — Eval harness & mesh-quality instrumentation (record-only)
+- **0.1 Mesh-metrics module** — watertightness, non-manifold edges/vertices, boundary loops, hole count, component count, triangle aspect/min-angle histograms, degenerates, roughness (Laplacian residual + band-pass waviness, seeding from `probe_mesh.py`), BVH self-intersections (works >150k tris — closes the "measure" half of backlog #10), base-planarity RMS. Call sites (record-only) in CleanMesh/FillHoles/DecimateMesh/GenerateExports → `ctx.metrics` → quality.json. *Accept*: references re-run with identical scores, <5% overhead. *Rollback*: remove call sites.
+- **0.2 Texture coverage tracking** (owner's "cheap, do first") — textured-face ratio, patch count/size distribution, per-face view-quality proxy; parse mesh/atlas UVs directly, not OpenMVS logs. E501 gate stays off; record only. *Accept*: phoenix full reports ≈14.4k patches + a coverage number.
+- **0.3 Variance characterization** — N≥3 identical phoenix-preview runs in one WSL invocation (idle-suspend gotcha); record spreads + inter-run chamfer/Hausdorff between export meshes; commit the variance envelope. Tolerances for 0.4 derive from it (≈1.5× observed spread).
+- **0.4 Regression harness + pinned baselines** — new `eval/` dir: `eval_run.py`, `eval_regression.py`, `eval_compare.py` (A/B with significance vs. the envelope), `eval/baselines/*.json` with explicit `--rebaseline` + signed-off reason field. Reference inputs `IMG_1901.MOV`/`IMG_1929.MOV` are already in the repo. *Accept*: 3 consecutive green runs; an injected regression (Poisson depth −2) is flagged.
+- **0.5 Silent-failure surfacing** — prominent warnings for vertex-color fallback (91→64 class), mixed-aspect fallback, plane-cut skip; record SfM model count + chosen-model share. Warnings only; GUI surfaces them.
+
+### Phase 1 — Score v2 + cheap validation gates (first behavior changes)
+- **1.1 Quality score v2** — geometry := min(density-normalized point support, mesh-integrity penalty ladder, surface fidelity = mesh↔fused-cloud p95 distance); texture := mode_factor × lin(textured_face_ratio, 0.85→0.99). Versioned (`score_version: 2`), v1 computed alongside for one release; badge thresholds mapped so references keep their class unless a real defect justifies otherwise (customer-visible on fotoscraft). *Rollback*: version flag.
+- **1.2 Degenerate depth-map validation** pre-fusion (valid-pixel ratio, depth-range sanity on sampled `.geometric.bin` maps). Warn-only fallback mode.
+- **1.3 Multi-model coverage gate** — chosen sparse model must hold ≥X% of registered images; warn-first.
+- **1.4 Sharpness normalization + E303 review** — ship normalized metric as recorded parallel signal first; flip selection only after A/B (the only Phase 1 item that changes geometry inputs). Param `sharpness_metric: lapvar|lapvar_norm`.
+
+### Phase 2 — Geometry ladder I: cheap wins in the existing stack (all A/B'd via harness)
+
+**Phase 2 implementation status (2026-07-07):** experiment scaffolding is now
+implemented locally but not committed yet. The pipeline has safe-default params
+for `dense_profile`, `sam2_carve_profile`, `base_cap`, and `coverage_selection`;
+`quality.json` records active profiles; CLI, Modal local entrypoint, GUI API, and
+the eval harness can pass the same profile flags. Current defaults preserve the
+production path. `base_cap=auto` is optional and warn/fallback-only until
+`manifold3d` is verified on the worker. `coverage_selection=flow_bins` is
+record-only for now so it cannot contaminate the 2.1 dense-profile sweep.
+
+**Next operator sequence:**
+1. Commit the Phase 2 scaffolding once reviewed; leave `IMG_1901.MOV`,
+   `IMG_1929.MOV`, and this plan file decision explicit rather than `git add -A`.
+2. On the actual worker environment, run the full `test_gates.py` suite and
+   verify `manifold3d` import/wheel support before any `base_cap=auto` run.
+3. Pin/refresh eval baselines before accepting any profile: confirm
+   `IMG_1901.MOV=phoenix` and `IMG_1929.MOV=sneaker`, run the phoenix-preview
+   variance envelope, then run regression baselines.
+4. Run profile sweeps one variable family at a time:
+   `--dense-profile patchmatch_detail`, `patchmatch_strict`, then
+   `fusion_strict`; compare with `eval_compare.py --chamfer`.
+5. Only after 2.1 settles, run `--sam2-carve-profile sam2_tight` /
+   `sam2_aggressive`; then test `--base-cap auto`; defer true coverage-aware
+   selection implementation until these geometry experiments are attributed.
+
+- **2.1 PatchMatch/stereo_fusion tuning** — *deliberately before RefineMesh*: zero new dependencies; the dominant stage (84% of compute) runs at pure defaults; better depth maps improve both the mesh and any later photometric refinement (gains compound). Sweep window/samples/iterations/geom-consistency regularizer/filter NCC + fusion reproj/depth/normal errors; params move into `TIERS` profiles. *Accept*: beats defaults outside the variance envelope on ≥2 captures (fidelity/roughness/hole count, not point count), no texture-coverage regression, ≤+25% wall. *Risk*: overfitting two reference objects — add one new reference capture (different material) before locking. *Rollback*: one-line tier revert.
+- **2.2 SAM2 carving re-measure** — cheapest potential win in the repo: the code exists, SAM2 masks (median conf 0.96) shipped 07-04, only measurement is missing. A/B with 0.2 detecting texture scrambling objectively. Gate carve aggressiveness on recorded `mask_backend` (Modal has no SAM2 → stays conservative). If it fails again, close the item formally. Sequenced before RefineMesh for attribution.
+- **2.3 Coverage-aware frame selection** — azimuth binning via optical-flow rotation proxy (option b: cheap low-res SfM pre-pass, only if metrics demand). Flag-gated, video-only initially; do **not** interleave with 2.1's sweep. *Accept*: equal-or-better registration, reduced hole count/inter-run chamfer; azimuth histogram recorded.
+- **2.4 Flat base capping via manifold3d plane-clip** (parallel-safe — disjoint code region): replaces the parked hand-rolled boundary tracing; guaranteed-manifold boolean against the RANSAC plane, pymeshfix path retained as fallback on any boolean failure (existing degradation idiom). *Risk flag*: new native dep incl. Modal image; verify wheels for linux/py3.11 first. *Accept*: base-planarity RMS ≈ 0, watertight/winding gates pass, bottomless objects still skip cleanly.
+
+### Phase 3 — Geometry ladder II: step changes & print fidelity (highest risk; enter with harness green)
+- **3.1 OpenMVS CUDA build + RefineMesh (print/full only)** — owner's #1 "genuine step-change". New optional stage after GenerateMesh; preview tier keeps it off permanently. *Risk flag — riskiest build in the roadmap*: OpenMVS v2.4.0 CMake likely predates sm_120/Blackwell (`CMAKE_CUDA_ARCHITECTURES=120` patching, heavy CGAL/VCG chain, WSL2); the `-i/-w` path gotcha applies. Fallback: evaluate CPU RefineMesh at reduced iterations before abandoning. *Accept*: beats Phase 2 baseline outside variance on fidelity/roughness at print tier; no watertight/self-intersection regression (0.1's BVH check is the gate). *Rollback*: absent binary → stage auto-skips with warning (TextureMesh idiom).
+- **3.2 Metric scale** — EXIF focal+sensor DB captured at NormalizeImages (before resampling strips EXIF), applied at the exports print transform; `scale_source: metric_exif|normalized_100mm` in the printability manifest; require focal **and** sensor match else fall back (wrong-scale prints are worse than no-scale). ArUco = separate product decision. *Accept*: known-dimension object within ±2–3%.
+- **3.3 Thickness/min-feature analysis** — sampled ray-cast, warn-only field in printability manifest + suggested scale-up; synthetic thin-wall fixture in test_gates.
+- **3.4 GLOMAP + vocab-tree (stretch, opt-in)** — sequenced last: no current reference exhibits mapper drift; acquire a long-orbit reference first. *Risk flag*: GLOMAP↔from-source COLMAP 4.2.0 version coupling. Incremental mapper stays default.
+
+### Phase 4 — Texture & perceived detail (after geometry stabilizes)
+- **4.1 Blotchy-patch diagnosis→fix** driven by 0.2 data (view filtering / outlier-view rejection / resolution-level), post-3.1 so texture isn't tuned against a mesh about to change. Fix or formally close.
+- **4.2 xatlas re-bake + normal-map baking** — single coherent UV atlas; the sanctioned consumer of normals-space detail (GLB only, never STL). Reuses Track-B `_nearest_on_mesh` machinery. Current atlas path retained as fallback.
+
+### Phase 5 — Throughput (only where harness shows zero metric delta)
+Order: (1) concurrent-GPU measurement (dense uses ~2 GB of 16 GB VRAM — biggest aggregate lever; needs H1 queue to exploit safely), (2) NVDEC decode, (3) GPU rembg, (4) Modal warm containers/fan-out. All flag-gated.
+
+### Track H — Commercial hardening (parallel; `gui/server.py` + new modules only, never touches geometry code)
+- **H0 now**: commit the pending server.py localhost-bypass + gui/README diffs; reconcile WSL-side clone drift.
+- **H1**: SQLite job persistence + queue with cpu/cpu-heavy/gpu lanes (gpu width 1 until Phase 5 measures) — finally implements design doc §4; fixes restart orphaning + GPU collisions. *Accept*: kill server mid-job → restart → job resumes via manifests or is marked recoverable; two GPU jobs serialize. *Rollback*: dispatcher flag → legacy threads.
+- **H2**: cancel/retry API (retry = manifest resume) + video-job-poller unknown-status handling (jobs stuck "running" forever today).
+- **H3**: config extraction for all hardcoded machine constants; startup validation.
+- **H4**: auth fail-closed (unset key ⇒ 401 for non-localhost; explicit `--dev-open` escape); remove server-side `shell=True`.
+- **H5**: retention/TTL + disk watermark, with an **explicit exclusion list for pinned reference jobs** (or the harness breaks itself).
+
+## 9. Validation strategy
+
+**Recorded per run** (Phase 0 creates these in quality.json): capture (kept frames, normalized sharpness distribution, azimuth histogram, dedup ratio); SfM (registered ratio, model count + chosen share, reprojection error, track lengths); dense (per-depth-map valid-pixel distribution, fused points, fusion rejection stats); mesh per stage + export (watertight, non-manifold counts, boundary loops, holes, components, tri quality histograms, degenerates, self-intersections via BVH, roughness ‰diag, surface fidelity = mesh↔fused-cloud RMS/p95, base planarity, detail-transfer stats); texture (mode with loud fallback warning, textured-face ratio, patch count/distribution, atlas utilization); ops (peak RSS/stage, GPU util+VRAM, wall/stage).
+
+**Harness-only (release gates, not per-job score)**: inter-run chamfer/Hausdorff p95 and metric spreads on pinned references — the variance envelope defines A/B significance for every roadmap item. Consistency stays out of the single-run score by design.
+
+**Score integration**: every new sub-metric ships record-only ≥1 release before entering score v2 (Phase 0 → Phase 1 sequencing enforces this).
+
+## 10. Final recommended implementation order
+
+| # | Item | Quality gain | Difficulty | Risk |
+|---|------|--------------|------------|------|
+| 1 | Phase 0 harness + metrics (0.1–0.5) | Multiplicative — everything else is unverifiable without it | Low–Med | Low |
+| 2 | 1.1 Score v2 (+1.2/1.3 gates) | Makes wins/regressions visible to product | Low | Low (versioned) |
+| 3 | 2.1 PatchMatch/fusion tuning | Direct accuracy on the 84%-of-compute stage, currently all defaults | Low | Low |
+| 4 | 2.2 SAM2 carving re-measure | Cheapest potential win; code exists, only measurement missing | Trivial | Low |
+| 5 | 2.4 manifold3d base cap | Highest STL-visible win per effort | Med | Med (new native dep) |
+| 6 | 2.3 Coverage-aware selection | Fewer holes, better consistency | Med | Med |
+| 7 | 3.1 CUDA RefineMesh | Largest single expected geometry gain | High | **High (sm_120/WSL2 build)** |
+| 8 | 3.2 Metric scale + 3.3 thickness | Print correctness cluster | Med | Low–Med |
+| 9 | 4.1 blotch fix → 4.2 xatlas+normal maps | Texture/perceived detail | Med | Low–Med |
+| 10 | 3.4 GLOMAP (stretch) / Phase 5 speed | Speculative / quality-neutral only | Med–High | High / Low |
+| ∥ | Track H0–H5 (parallel throughout) | Commercial viability; enables Phase 5 | Med | Low (isolated code) |
+
+**Gap analysis in one line each**: measurement (none → pinned-baseline harness; low difficulty; unlocks everything) · dense quality (defaults → tuned per-tier profiles + RefineMesh; med/high; largest geometry gain; depends on harness) · mesh cleanup (conservative carve + organic base seal → SAM2-gated carve + boolean flat cap; low/med; visible STL gain) · print correctness (100 mm normalization → metric scale + thickness warnings; med; commercial requirement) · texture (fragmented MRF atlas → coverage-tracked, re-baked atlas + normal maps; med; perceived quality) · ops (thread-per-job, open API, no retention → queued, persistent, fail-closed, retained; med; commercial requirement; zero geometry risk).
+
+## Verification
+
+- Phase 0 exit: `eval_regression.py` green 3× consecutively on pinned phoenix/sneaker baselines; injected Poisson-depth regression flagged; scores byte-identical pre/post instrumentation.
+- Every subsequent task: `eval_compare.py` delta outside the 0.3 variance envelope in the improving direction, `test_gates.py` green, references keep badge class, STL watertight/winding gates pass.
+- Track H: kill-server-mid-job recovery test; unauthenticated remote request → 401; two concurrent GPU submissions serialize.
+
+## Notes on execution
+
+- Current execution point (2026-07-07): Phase 0 and Phase 1 have been committed
+  and pushed. Phase 2 scaffolding is implemented locally and should be reviewed,
+  committed, then exercised through the worker-side eval harness before any
+  profile becomes default.
+- Previous decisions honored throughout: no monocular-depth revival, carving stays conservative until measured, AGPL surface stays subprocess-only, pymeshfix stays pinned, manifest/stage boundaries untouched.

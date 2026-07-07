@@ -29,6 +29,10 @@ def main():
     ap.add_argument("--name", required=True, help="envelope name, e.g. phoenix-preview")
     ap.add_argument("--tier", default="preview")
     ap.add_argument("--surface", default="auto")
+    ap.add_argument("--dense-profile", default="default")
+    ap.add_argument("--sam2-carve-profile", default="off")
+    ap.add_argument("--base-cap", default="off")
+    ap.add_argument("--coverage-selection", default="off")
     ap.add_argument("-n", "--runs", type=int, default=3)
     ap.add_argument("--jobs-root", default=str(Path.home() / "photo3d-pipeline" / "jobs" / "eval"))
     ap.add_argument("--python", default=str(default_python()))
@@ -43,7 +47,11 @@ def main():
         jd = Path(a.jobs_root) / f"{a.name}-r{i}"
         t0 = time.time()
         print(f"== run {i + 1}/{a.runs} -> {jd}")
-        rc = run_pipeline(src, jd, a.tier, a.surface, Path(a.python), jd / "eval_run.log")
+        rc = run_pipeline(src, jd, a.tier, a.surface, Path(a.python), jd / "eval_run.log",
+                          dense_profile=a.dense_profile,
+                          sam2_carve_profile=a.sam2_carve_profile,
+                          base_cap=a.base_cap,
+                          coverage_selection=a.coverage_selection)
         print(f"   rc={rc} in {time.time() - t0:.0f}s")
         if rc != 0:
             raise SystemExit(f"run {i} failed — see {jd / 'eval_run.log'}")
@@ -73,6 +81,10 @@ def main():
         print(f"   chamfer r{ia}<->r{ib}: mean {mean:.3f}, p95 {p95:.3f} (permille of diag)")
 
     out = {"name": a.name, "input": str(a.input), "tier": a.tier, "runs": a.runs,
+           "profiles": {"dense_profile": a.dense_profile,
+                        "sam2_carve_profile": a.sam2_carve_profile,
+                        "base_cap": a.base_cap,
+                        "coverage_selection": a.coverage_selection},
            "job_dirs": [str(j) for j in job_dirs], "metric_spread": spread,
            "inter_run_chamfer": chamfers,
            "generated": time.strftime("%Y-%m-%d %H:%M:%S")}

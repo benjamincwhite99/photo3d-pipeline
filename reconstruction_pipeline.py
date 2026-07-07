@@ -47,6 +47,64 @@ TIERS = {
                   export_tris=500_000, preview_tris=150_000, atlas=4096),
 }
 
+DENSE_PROFILES = {
+    # Current production behavior: no extra COLMAP flags beyond dense_max and
+    # geometric consistency. Phase 2 profiles are opt-in until eval accepts one.
+    "default": {"patch_match": {}, "fusion": {}},
+    "patchmatch_detail": {
+        "patch_match": {
+            "PatchMatchStereo.window_radius": 7,
+            "PatchMatchStereo.num_samples": 25,
+            "PatchMatchStereo.num_iterations": 7,
+        },
+        "fusion": {},
+    },
+    "patchmatch_strict": {
+        "patch_match": {
+            "PatchMatchStereo.geom_consistency_regularizer": 0.5,
+            "PatchMatchStereo.filter_min_ncc": 0.1,
+            "PatchMatchStereo.filter_min_num_consistent": 3,
+        },
+        "fusion": {},
+    },
+    "fusion_strict": {
+        "patch_match": {},
+        "fusion": {
+            "StereoFusion.max_reproj_error": 1.5,
+            "StereoFusion.max_depth_error": 0.005,
+            "StereoFusion.max_normal_error": 5,
+        },
+    },
+}
+
+SAM2_CARVE_PROFILES = {
+    # "off" means no Phase 2 SAM2 experiment: preserve the legacy conservative
+    # mask carve that already exists in the pipeline.
+    "off": {"requires_sam2": False, "seen_min": 3, "inside_frac": 0.50,
+            "dilation_divisor": 50},
+    "sam2_tight": {"requires_sam2": True, "seen_min": 3, "inside_frac": 0.60,
+                   "dilation_divisor": 67},
+    "sam2_aggressive": {"requires_sam2": True, "seen_min": 2, "inside_frac": 0.60,
+                        "dilation_divisor": 100},
+}
+
+BASE_CAP_MODES = {"off", "auto"}
+COVERAGE_SELECTION_MODES = {"off", "flow_bins"}
+
+
+def _profile_flags(profile: dict, section: str) -> str:
+    return " ".join(f"--{k} {v}" for k, v in profile.get(section, {}).items())
+
+
+def _active_profiles(params: dict) -> dict:
+    return {
+        "dense_profile": params.get("dense_profile", "default"),
+        "sam2_carve_profile": params.get("sam2_carve_profile", "off"),
+        "base_cap": params.get("base_cap", "off"),
+        "coverage_selection": params.get("coverage_selection", "off"),
+    }
+
+
 # Section 5 progress contributions (mask/splat stages not implemented in MVP).
 PROGRESS = {
     "ValidateInput": 2, "ExtractVideoFrames": 4, "ScoreImages": 3, "SelectBestFrames": 3,
@@ -88,8 +146,22 @@ class StageError(Exception):
 class Ctx:
     def __init__(self, job_dir: Path, params: dict):
         self.job_dir = Path(job_dir).resolve()
-        self.params = params
-        self.tier = dict(TIERS[params.get("tier", "preview")])
+        self.params = {
+            "dense_profile": "default",
+            "sam2_carve_profile": "off",
+            "base_cap": "off",
+            "coverage_selection": "off",
+            **params,
+        }
+        if self.params["dense_profile"] not in DENSE_PROFILES:
+            raise ValueError(f"unknown dense_profile: {self.params['dense_profile']}")
+        if self.params["sam2_carve_profile"] not in SAM2_CARVE_PROFILES:
+            raise ValueError(f"unknown sam2_carve_profile: {self.params['sam2_carve_profile']}")
+        if self.params["base_cap"] not in BASE_CAP_MODES:
+            raise ValueError(f"unknown base_cap: {self.params['base_cap']}")
+        if self.params["coverage_selection"] not in COVERAGE_SELECTION_MODES:
+            raise ValueError(f"unknown coverage_selection: {self.params['coverage_selection']}")
+        self.tier = dict(TIERS[self.params.get("tier", "preview")])
         self.input_type = None          # "video" | "photos"
         self.video_path = None
         self.metrics = {}               # stage -> metrics dict
@@ -378,15 +450,21 @@ def select_best_frames(ctx: Ctx):
                  "viewpoints work best.")
     # ponytail: optical-flow motion analysis (E203 pure-rotation, min-baseline) not
     # implemented; SfM registration gate (E302) catches those captures one stage later.
+    coverage_selection = ctx.params.get("coverage_selection", "off")
+    if coverage_selection != "off":
+        ctx.warn("Coverage-aware frame selection is being recorded but is not active until "
+                 "the dense-profile sweep is settled.")
 
     originals = ctx.d("selected_frames", "originals")
     for n in kept:
         shutil.copy2(ctx.job_dir / "frames" / n, originals / n)
     jwrite(ctx.job_dir / "metadata" / "selection_report.json",
            {"kept": len(kept), "candidates": len(names), "sharpness_floor": floor,
-            "blur_reject_pct": blur_reject_pct, "frames": kept})
+            "blur_reject_pct": blur_reject_pct, "coverage_selection": coverage_selection,
+            "frames": kept})
     return {"outputs": ["selected_frames/originals/", "metadata/selection_report.json"],
-            "kept": len(kept), "blur_reject_pct": blur_reject_pct}
+            "kept": len(kept), "blur_reject_pct": blur_reject_pct,
+            "coverage_selection": coverage_selection}
 
 
 def normalize_images(ctx: Ctx):
@@ -609,6 +687,9 @@ def run_dense_reconstruction(ctx: Ctx):
     ws = ctx.d("dense") / "workspace"
     norm = ctx.job_dir / "selected_frames" / "normalized"
     model = ctx.job_dir / "sfm" / "sparse" / "0"
+    dense_profile_name = ctx.params.get("dense_profile", "default")
+    dense_profile = DENSE_PROFILES[dense_profile_name]
+    patch_flags = _profile_flags(dense_profile, "patch_match")
     try:
         sh(ctx, "RunDenseReconstruction",
            f'colmap image_undistorter --image_path "{norm}" --input_path "{model}" '
@@ -616,7 +697,7 @@ def run_dense_reconstruction(ctx: Ctx):
         sh_dense_progress(ctx, "RunDenseReconstruction",
            f'colmap patch_match_stereo --workspace_path "{ws}" --workspace_format COLMAP '
            f'--PatchMatchStereo.geom_consistency true '
-           f'--PatchMatchStereo.max_image_size {ctx.tier["dense_max"]}')
+           f'--PatchMatchStereo.max_image_size {ctx.tier["dense_max"]} {patch_flags}'.strip())
     except RuntimeError as e:
         # E901 ladder: retried once by the runner at halved resolution (section 14).
         raise StageError("E401", "We couldn't build detailed geometry from these images.",
@@ -634,6 +715,8 @@ def run_dense_reconstruction(ctx: Ctx):
         raise StageError("E401", "We couldn't build detailed geometry from these images.",
                          dev=f"valid depth maps: {n_depth}")
     return {"outputs": ["dense/workspace/stereo/"], "depth_maps": n_depth,
+            "dense_profile": dense_profile_name,
+            "patch_match_flags": dense_profile.get("patch_match", {}),
             "depth_map_rate": round(n_depth / max(registered, 1), 4),
             **depth_validation}
 
@@ -641,10 +724,13 @@ def run_dense_reconstruction(ctx: Ctx):
 def fuse_depth_maps(ctx: Ctx):
     ws = ctx.job_dir / "dense" / "workspace"
     fused = ctx.job_dir / "dense" / "fused.ply"
+    dense_profile_name = ctx.params.get("dense_profile", "default")
+    dense_profile = DENSE_PROFILES[dense_profile_name]
+    fusion_flags = _profile_flags(dense_profile, "fusion")
     try:
         sh(ctx, "FuseDepthMaps",
            f'colmap stereo_fusion --workspace_path "{ws}" --workspace_format COLMAP '
-           f'--input_type geometric --output_path "{fused}"')
+           f'--input_type geometric --output_path "{fused}" {fusion_flags}'.strip())
     except RuntimeError as e:
         raise StageError("E402", "We couldn't fuse the depth data into a 3D model.",
                          dev=str(e)[-2000:], transient=True)
@@ -658,7 +744,9 @@ def fuse_depth_maps(ctx: Ctx):
     if n < 100_000:
         ctx.warn("This capture produced a preview-quality model. More sharp, overlapping "
                  "views will improve it.")
-    return {"outputs": ["dense/fused.ply", "dense/fusion_stats.json"], "points": n}
+    return {"outputs": ["dense/fused.ply", "dense/fusion_stats.json"], "points": n,
+            "dense_profile": dense_profile_name,
+            "fusion_flags": dense_profile.get("fusion", {})}
 
 
 def _sam2_predictor():
@@ -777,7 +865,15 @@ def _mask_carve(ctx: Ctx, pcd):
     from PIL import Image
 
     if not ctx.metrics.get("GenerateMasks", {}).get("usable"):
-        return pcd, None
+        return pcd, None, {"mask_carve_active": False}
+    profile_name = ctx.params.get("sam2_carve_profile", "off")
+    profile = SAM2_CARVE_PROFILES[profile_name]
+    mask_mode = ctx.metrics.get("GenerateMasks", {}).get("mode")
+    active_profile = profile_name
+    if profile.get("requires_sam2") and mask_mode != "rembg+sam2":
+        # Modal and non-SAM2 local runs stay on the known-conservative carve.
+        active_profile = "off"
+        profile = SAM2_CARVE_PROFILES["off"]
     rec = pycolmap.Reconstruction(str(ctx.job_dir / "dense" / "workspace" / "sparse"))
     pts = np.asarray(pcd.points)
     seen = np.zeros(len(pts))
@@ -791,7 +887,7 @@ def _mask_carve(ctx: Ctx, pcd):
         h, w = mask.shape
         # Dilate ~2% of frame width: forgives per-frame mask errors on thin parts
         # (tails, perches) so real surface isn't carved away.
-        k = max(9, (max(h, w) // 50) | 1)
+        k = max(9, (max(h, w) // profile["dilation_divisor"]) | 1)
         mask = cv2.dilate(mask.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
         cfw = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
         M = cfw.matrix()  # 3x4 world->cam
@@ -805,12 +901,20 @@ def _mask_carve(ctx: Ctx, pcd):
         idx = np.where(inb)[0]
         seen[idx] += 1
         inside[idx] += mask[v[idx].astype(int), u[idx].astype(int)]
-    keep = (seen >= 3) & (inside >= 0.5 * np.maximum(seen, 1))
+    keep = (seen >= profile["seen_min"]) & (inside >= profile["inside_frac"] * np.maximum(seen, 1))
     frac = float(keep.mean())
+    stats = {"mask_carve_active": active_profile != "off",
+             "sam2_carve_profile": profile_name,
+             "mask_carve_profile_applied": active_profile,
+             "mask_backend": mask_mode,
+             "mask_carve_seen_min": profile["seen_min"],
+             "mask_carve_inside_frac": profile["inside_frac"],
+             "mask_carve_dilation_divisor": profile["dilation_divisor"],
+             "mask_carve_kept_frac": frac}
     if frac < 0.05:  # over-carve guard (section 5 RemoveArtifacts guard, same idea)
         ctx.warn("Background removal was skipped to avoid deleting the subject.")
-        return pcd, None
-    return pcd.select_by_index(np.where(keep)[0]), frac
+        return pcd, None, {**stats, "mask_carve_skipped": "over-carve guard"}
+    return pcd.select_by_index(np.where(keep)[0]), frac, stats
 
 
 def _poisson_depth_for(spacing: float, diag: float, tier_depth: int) -> int:
@@ -829,8 +933,9 @@ def generate_mesh(ctx: Ctx):
     import open3d as o3d
     pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
     carve_frac = None
+    carve_stats = {}
     try:
-        pcd, carve_frac = _mask_carve(ctx, pcd)
+        pcd, carve_frac, carve_stats = _mask_carve(ctx, pcd)
     except Exception as e:
         ctx.warn("Object isolation failed; the model may include background geometry.")
         (ctx.d("logs") / "GenerateMesh.log").open("a").write(f"\nmask carve failed: {e}\n")
@@ -878,7 +983,7 @@ def generate_mesh(ctx: Ctx):
     o3d.io.write_triangle_mesh(str(out), mesh)
     return {"outputs": ["mesh/raw_highpoly.ply"], "tris": len(mesh.triangles),
             "poisson_depth": depth, "point_spacing_frac": spacing / diag if diag else None,
-            "object_point_fraction": carve_frac}
+            "object_point_fraction": carve_frac, **carve_stats}
 
 
 def clean_mesh(ctx: Ctx):
@@ -1015,6 +1120,32 @@ def _carve_background_color(ctx: Ctx, m):
     return _drop_small_patches(m, drop)
 
 
+def _manifold_base_cap(ctx: Ctx, m, n, d):
+    """Optional Phase 2.4 plane cap. The dependency is deliberately optional:
+    any import/API/boolean failure falls back to the current cut+MeshFix path."""
+    if ctx.params.get("base_cap", "off") != "auto":
+        return None, {"base_cap": "off"}
+    try:
+        import trimesh
+        from manifold3d import Manifold, Mesh
+
+        verts = np.asarray(m.vertices, dtype=np.float32)
+        faces = np.asarray(m.faces, dtype=np.uint32)
+        solid = Manifold(Mesh(vert_properties=verts, tri_verts=faces))
+        clipped = solid.trim_by_plane(tuple(np.asarray(n, dtype=float)), float(d))
+        mesh = clipped.to_mesh()
+        out = trimesh.Trimesh(np.asarray(mesh.vert_properties)[:, :3],
+                              np.asarray(mesh.tri_verts), process=False)
+        if len(out.faces) == 0 or out.area < 0.50 * m.area:
+            raise RuntimeError("manifold cap removed too much surface")
+        return out, {"base_cap": "manifold3d", "base_cap_tris": len(out.faces)}
+    except Exception as e:
+        ctx.warn("Flat base capping was skipped; using the standard repair path.")
+        (ctx.d("logs") / "RemoveArtifacts.log").open("a").write(
+            f"\nbase cap failed: {e}\n")
+        return None, {"base_cap": "fallback", "base_cap_error": str(e)[:200]}
+
+
 def _cut_support_plane(ctx: Ctx, m):
     """Section 8 background signal #2: RANSAC the dominant plane (table/floor) in
     the full fused cloud and cut everything at/below it. Catches table fragments
@@ -1029,7 +1160,7 @@ def _cut_support_plane(ctx: Ctx, m):
         # No dominant support plane in view — previously a silent skip; the STL
         # then keeps its as-scanned base and orientation, which the user should know.
         ctx.warn("No flat support surface was detected; the model's base is left as scanned.")
-        return m, False
+        return m, False, {"base_cap": "no-plane"}
     n, d = np.array(plane[:3]), plane[3]
     s = m.triangles_center @ n + d
     if np.median(s) < 0:  # orient so the object sits on the positive side
@@ -1044,10 +1175,13 @@ def _cut_support_plane(ctx: Ctx, m):
     area = m.area_faces
     if area[drop].sum() > 0.35 * area.sum():
         ctx.warn("Support-surface removal was skipped to avoid deleting the subject.")
-        return m, True
+        return m, True, {"base_cap": "over-removal-guard"}
+    capped, cap_stats = _manifold_base_cap(ctx, m, n, d)
+    if capped is not None:
+        return capped, True, cap_stats
     m.update_faces(~drop)
     m.remove_unreferenced_vertices()
-    return m, True
+    return m, True, cap_stats
 
 
 def remove_artifacts(ctx: Ctx):
@@ -1058,8 +1192,9 @@ def remove_artifacts(ctx: Ctx):
     # textures/distorted geometry after MeshFix, while no-carve runs were clean.
     # Background chunks it targeted need SAM2-quality masks, not more thresholds.
     plane_found = False
+    plane_stats = {}
     try:
-        m, plane_found = _cut_support_plane(ctx, m)
+        m, plane_found, plane_stats = _cut_support_plane(ctx, m)
     except Exception as e:
         (ctx.d("logs") / "RemoveArtifacts.log").open("a").write(f"\nplane cut failed: {e}\n")
     # ponytail: color-based carving disabled — the ring sample includes the
@@ -1092,7 +1227,8 @@ def remove_artifacts(ctx: Ctx):
     # GenerateMasks stage — not in MVP; component analysis covers floaters.
     m.export(ctx.job_dir / "mesh" / "object_highpoly.ply")
     return {"outputs": ["mesh/object_highpoly.ply"], "components": len(parts),
-            "tris": len(m.faces), "support_plane_found": plane_found}
+            "tris": len(m.faces), "support_plane_found": plane_found,
+            **plane_stats}
 
 
 def fill_holes(ctx: Ctx):
@@ -1807,6 +1943,7 @@ def generate_quality_report(ctx: Ctx, status: str, error: dict | None):
         "dimension_details": {"geometry": geometry_detail},
         "stage_status": ctx.stage_status, "timings_s": ctx.timings,
         "metrics": M, "warnings": ctx.warnings, "errors": ctx.errors, "error": error,
+        "profiles": _active_profiles(ctx.params),
         "cost": {"wall_seconds": round(sum(ctx.timings.values()), 1),
                  "gpu_seconds": round(sum(v for k, v in ctx.timings.items()
                                           if k in gpu_stages), 1)},
@@ -1972,9 +2109,21 @@ if __name__ == "__main__":
                          "detailed/auto: current behavior")
     ap.add_argument("--target-size-mm", type=float, default=100.0,
                     help="STL print normalization: longest dimension in mm")
+    ap.add_argument("--dense-profile", default="default", choices=list(DENSE_PROFILES),
+                    help="Phase 2 dense reconstruction experiment profile")
+    ap.add_argument("--sam2-carve-profile", default="off", choices=list(SAM2_CARVE_PROFILES),
+                    help="Phase 2 SAM2 carve experiment profile")
+    ap.add_argument("--base-cap", default="off", choices=sorted(BASE_CAP_MODES),
+                    help="Phase 2 flat-base cap experiment")
+    ap.add_argument("--coverage-selection", default="off", choices=sorted(COVERAGE_SELECTION_MODES),
+                    help="Phase 2 coverage-aware selection experiment")
     a = ap.parse_args()
     jd = Path(a.job_dir)
     (jd / "raw").mkdir(parents=True, exist_ok=True)
     src = Path(a.input)
     shutil.copy2(src, jd / "raw" / src.name)
-    run_job(jd, {"tier": a.tier, "surface": a.surface, "target_size_mm": a.target_size_mm})
+    run_job(jd, {"tier": a.tier, "surface": a.surface, "target_size_mm": a.target_size_mm,
+                 "dense_profile": a.dense_profile,
+                 "sam2_carve_profile": a.sam2_carve_profile,
+                 "base_cap": a.base_cap,
+                 "coverage_selection": a.coverage_selection})
