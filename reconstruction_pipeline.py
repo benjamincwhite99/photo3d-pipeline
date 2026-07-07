@@ -98,6 +98,8 @@ class Ctx:
         self.warnings = []              # user-facing warning strings
         self.errors = []                # {stage, code, user_message, dev}
         self.texture_mode = None        # "mrf" | "vertex" | None
+        self.done_pct = 0.0             # set by run_job before each stage; lets a
+                                         # stage print its own intra-stage progress
 
     def d(self, *parts) -> Path:
         p = self.job_dir.joinpath(*parts)
@@ -122,6 +124,44 @@ def sh(ctx: Ctx, stage: str, cmd: str, cwd=None):
         lf.write(f"\n$ {cmd}\n")
         lf.flush()
         p = subprocess.run(cmd, shell=True, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT)
+    if p.returncode != 0:
+        tail = "".join(open(log, errors="replace").readlines()[-30:])
+        raise RuntimeError(f"command failed (rc={p.returncode}): {cmd}\n--- log tail ---\n{tail}")
+
+
+# patch_match_stereo (the slow half of RunDenseReconstruction) has no progress
+# signal of its own in the [pct%] stage log — it runs as one long subprocess,
+# so gui/server.py sees 0% for the whole stage (often 10-20+ min). COLMAP does
+# print "Processing view N / M" per-view to its own stdout though, so tail
+# that here and turn it into the same [pct%] format the GUI already parses.
+DENSE_VIEW_RE = re.compile(r"Processing view (\d+)\s*/\s*(\d+)")
+
+
+def sh_dense_progress(ctx: Ctx, stage: str, cmd: str, cwd=None):
+    """Like sh(), but also emits incremental [pct%] progress on real stdout by
+    tailing COLMAP's own per-view log lines, scaled within this stage's slice
+    of the overall progress bar (ctx.done_pct .. +PROGRESS[stage])."""
+    log = ctx.d("logs") / f"{stage}.log"
+    base_pct = ctx.done_pct
+    weight = PROGRESS.get(stage, 0)
+    label = USER_LABELS.get(stage, stage)
+    last_shown = -1
+    with open(log, "a") as lf:
+        lf.write(f"\n$ {cmd}\n")
+        lf.flush()
+        p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, bufsize=1)
+        for line in p.stdout:
+            lf.write(line)
+            m = DENSE_VIEW_RE.search(line)
+            if m:
+                done, total = int(m.group(1)), int(m.group(2))
+                pct = base_pct + weight * (done / total if total else 0)
+                shown = int(pct)
+                if shown != last_shown:
+                    last_shown = shown
+                    print(f"[{pct:5.1f}%] {stage} — {label} ({done}/{total} views) ...", flush=True)
+        p.wait()
     if p.returncode != 0:
         tail = "".join(open(log, errors="replace").readlines()[-30:])
         raise RuntimeError(f"command failed (rc={p.returncode}): {cmd}\n--- log tail ---\n{tail}")
@@ -476,7 +516,7 @@ def run_dense_reconstruction(ctx: Ctx):
         sh(ctx, "RunDenseReconstruction",
            f'colmap image_undistorter --image_path "{norm}" --input_path "{model}" '
            f'--output_path "{ws}" --output_type COLMAP --max_image_size {ctx.tier["work_res"]}')
-        sh(ctx, "RunDenseReconstruction",
+        sh_dense_progress(ctx, "RunDenseReconstruction",
            f'colmap patch_match_stereo --workspace_path "{ws}" --workspace_format COLMAP '
            f'--PatchMatchStereo.geom_consistency true '
            f'--PatchMatchStereo.max_image_size {ctx.tier["dense_max"]}')
@@ -1589,6 +1629,7 @@ def run_job(job_dir, params: dict, checkpoint=None) -> dict:
                 continue
 
         print(f"[{done_pct:5.1f}%] {name} — {USER_LABELS.get(name, name)} ...")
+        ctx.done_pct = done_pct
         t0, attempt, max_attempts = time.time(), 0, 2
         while True:
             try:
