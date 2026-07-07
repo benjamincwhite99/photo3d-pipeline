@@ -311,8 +311,13 @@ def score_images(ctx: Ctx):
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0)
         gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1)
+        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        contrast_var = float(gray.var())
         scores[f.name] = {
-            "sharpness": float(cv2.Laplacian(gray, cv2.CV_64F).var()),
+            "sharpness": lap_var,
+            # Phase 1.4 telemetry only: contrast-normalized sharpness can be A/B'd
+            # later without changing today's proven frame-selection behavior.
+            "sharpness_norm": float(lap_var / max(contrast_var, 1.0)),
             "tenengrad": float((gx ** 2 + gy ** 2).mean()),
             "mean_lum": float(gray.mean()),
             "clip_hi": float((gray > 250).mean()),
@@ -322,9 +327,11 @@ def score_images(ctx: Ctx):
         }
     jwrite(ctx.job_dir / "metadata" / "frame_scores.json", scores)
     sharp = [s["sharpness"] for s in scores.values()]
+    sharp_norm = [s["sharpness_norm"] for s in scores.values()]
     kp = [s["keypoints"] for s in scores.values()]
     return {"outputs": ["metadata/frame_scores.json"], "n_scored": len(scores),
             "median_sharpness": float(np.median(sharp)) if sharp else 0,
+            "median_sharpness_norm": float(np.median(sharp_norm)) if sharp_norm else 0,
             "median_keypoints": float(np.median(kp)) if kp else 0}
 
 
@@ -473,6 +480,9 @@ def run_sfm(ctx: Ctx):
     chosen_share = registered / max(registered_all, 1)
     if len(models) > 1:
         ctx.warn("Your capture split into disconnected pieces; we reconstructed the largest one.")
+    if chosen_share < 0.75:
+        ctx.warn("The largest camera group covers only part of the capture; add more overlap "
+                 "around the missing side.")
     if rate < 0.40:
         raise StageError("E302", "We couldn't determine camera positions for most of your "
                          "images. Move *around* the subject (don't just pan) with plenty of "
@@ -527,6 +537,74 @@ def generate_sparse_cloud(ctx: Ctx):
 # Phase C — Dense reconstruction (section 2, stages 20-22)
 # --------------------------------------------------------------------------- #
 
+def _read_colmap_dense_array(path: Path):
+    """COLMAP dense arrays: ascii width&height&channels& header + float32 data."""
+    with Path(path).open("rb") as f:
+        header, ampersands = b"", 0
+        while ampersands < 3:
+            c = f.read(1)
+            if not c:
+                raise ValueError("truncated COLMAP dense-array header")
+            header += c
+            ampersands += c == b"&"
+        width, height, channels = [int(v) for v in header.decode("ascii").split("&")[:3]]
+        data = np.fromfile(f, dtype=np.float32)
+    expected = width * height * channels
+    if data.size < expected:
+        raise ValueError(f"truncated COLMAP dense-array payload ({data.size}/{expected})")
+    arr = data[:expected].reshape((width, height, channels), order="F")
+    return np.transpose(arr, (1, 0, 2)).squeeze()
+
+
+def _depth_map_stats(path: Path) -> dict:
+    depth = _read_colmap_dense_array(path)
+    if depth.ndim == 3:
+        depth = depth[:, :, 0]
+    depth = np.asarray(depth, dtype=np.float32).ravel()
+    finite = np.isfinite(depth)
+    valid = finite & (depth > 0)
+    valid_ratio = float(valid.mean()) if depth.size else 0.0
+    out = {"file": Path(path).name, "valid_pixel_ratio": valid_ratio}
+    if valid.sum() < 16:
+        return {**out, "depth_range_ratio": 0.0, "degenerate": True}
+    vals = depth[valid]
+    if len(vals) > 200_000:
+        vals = vals[:: max(1, len(vals) // 200_000)]
+    p05, p50, p95 = np.quantile(vals, [0.05, 0.50, 0.95])
+    depth_range = float(p95 - p05)
+    range_ratio = depth_range / max(abs(float(p50)), 1e-6)
+    degenerate = valid_ratio < 0.01 or depth_range <= 1e-6 or range_ratio < 1e-5
+    return {**out, "depth_p50": float(p50), "depth_range_ratio": float(range_ratio),
+            "degenerate": bool(degenerate)}
+
+
+def _validate_depth_maps(depth_files, sample_limit=24) -> dict:
+    files = sorted(Path(p) for p in depth_files)
+    if len(files) > sample_limit:
+        idx = np.linspace(0, len(files) - 1, sample_limit, dtype=int)
+        files = [files[i] for i in idx]
+    stats, errors = [], []
+    for p in files:
+        try:
+            stats.append(_depth_map_stats(p))
+        except Exception as e:
+            errors.append({"file": p.name, "error": str(e)})
+            stats.append({"file": p.name, "valid_pixel_ratio": 0.0,
+                          "depth_range_ratio": 0.0, "degenerate": True})
+    valid_ratios = [s["valid_pixel_ratio"] for s in stats]
+    range_ratios = [s["depth_range_ratio"] for s in stats]
+    degenerate = [s for s in stats if s.get("degenerate")]
+    return {
+        "depth_maps_sampled": len(stats),
+        "sampled_valid_depth_maps": len(stats) - len(degenerate),
+        "sampled_degenerate_depth_maps": len(degenerate),
+        "depth_valid_pixel_ratio_p05": float(np.quantile(valid_ratios, 0.05)) if stats else 0.0,
+        "depth_valid_pixel_ratio_p50": float(np.median(valid_ratios)) if stats else 0.0,
+        "depth_range_ratio_p50": float(np.median(range_ratios)) if stats else 0.0,
+        **({"depth_validation_errors": errors[:5]} if errors else {}),
+    }
+
+
 def run_dense_reconstruction(ctx: Ctx):
     ws = ctx.d("dense") / "workspace"
     norm = ctx.job_dir / "selected_frames" / "normalized"
@@ -543,11 +621,21 @@ def run_dense_reconstruction(ctx: Ctx):
         # E901 ladder: retried once by the runner at halved resolution (section 14).
         raise StageError("E401", "We couldn't build detailed geometry from these images.",
                          dev=str(e)[-2000:], transient=True)
-    n_depth = len(list((ws / "stereo" / "depth_maps").glob("*.bin")))
+    depth_files = list((ws / "stereo" / "depth_maps").glob("*.bin"))
+    n_depth = len(depth_files)
+    depth_validation = _validate_depth_maps(depth_files)
+    registered = ctx.metrics["RunSfM"]["registered"]
+    if depth_validation["sampled_degenerate_depth_maps"] > 0:
+        ctx.warn("Some dense depth maps looked degenerate; geometry may be incomplete.")
+    if n_depth < registered:
+        ctx.warn("Dense reconstruction produced fewer depth maps than registered views; "
+                 "some surfaces may be weak.")
     if n_depth < 0.5 * ctx.metrics["RunSfM"]["registered"]:
         raise StageError("E401", "We couldn't build detailed geometry from these images.",
                          dev=f"valid depth maps: {n_depth}")
-    return {"outputs": ["dense/workspace/stereo/"], "depth_maps": n_depth}
+    return {"outputs": ["dense/workspace/stereo/"], "depth_maps": n_depth,
+            "depth_map_rate": round(n_depth / max(registered, 1), 4),
+            **depth_validation}
 
 
 def fuse_depth_maps(ctx: Ctx):
@@ -1075,6 +1163,30 @@ def _nearest_on_mesh(src_mesh, points):
     return res["points"].numpy().astype(np.float64)
 
 
+def _mesh_cloud_fidelity(ctx: Ctx, mesh) -> dict:
+    """Record-only mesh support metric: how far final export vertices sit from
+    the measured fused cloud, normalized by bbox diagonal."""
+    import open3d as o3d
+    from scipy.spatial import cKDTree
+
+    pcd = o3d.io.read_point_cloud(str(ctx.job_dir / "dense" / "fused.ply"))
+    pts = np.asarray(pcd.points)
+    verts = np.asarray(mesh.vertices)
+    if len(pts) == 0 or len(verts) == 0:
+        return {}
+    rng = np.random.default_rng(0)
+    sample = verts[rng.choice(len(verts), min(50_000, len(verts)), replace=False)]
+    dist, _ = cKDTree(pts).query(sample, workers=-1)
+    diag = float(np.linalg.norm(mesh.get_max_bound() - mesh.get_min_bound()))
+    if diag <= 0:
+        return {}
+    return {
+        "mesh_cloud_fidelity_mean_frac": float(dist.mean() / diag),
+        "mesh_cloud_fidelity_p50_frac": float(np.quantile(dist, 0.50) / diag),
+        "mesh_cloud_fidelity_p95_frac": float(np.quantile(dist, 0.95) / diag),
+    }
+
+
 # Track B detail source, decided by measurement on both reference jobs
 # (2026-07-03): filled_highpoly is a near-no-op — quadric decimation keeps the
 # surviving vertices on the source surface (mean err ~1e-8 xdiag), so there is
@@ -1152,6 +1264,11 @@ def decimate_mesh(ctx: Ctx):
                 detail_src = src if DETAIL_SOURCE == "filled_highpoly.ply" else \
                     o3d.io.read_triangle_mesh(str(ctx.job_dir / "mesh" / DETAIL_SOURCE))
                 out.update(_transfer_highpoly_detail(mesh, detail_src))
+            try:
+                out.update(_mesh_cloud_fidelity(ctx, mesh))
+            except Exception as e:
+                (ctx.d("logs") / "DecimateMesh.log").open("a").write(
+                    f"\nmesh-cloud fidelity metric failed: {e}\n")
         p = ctx.job_dir / "mesh" / f"{name}.ply"
         o3d.io.write_triangle_mesh(str(p), mesh)
         out[name] = len(mesh.triangles)
@@ -1555,6 +1672,103 @@ def _lin(x, lo, hi):
     return float(np.clip(0.5 + 0.5 * (x - lo) / (hi - lo), 0.5, 1.0))
 
 
+def _inv_lin(x, lo, hi):
+    """Inverse of _lin: lower metric values score better."""
+    if x is None:
+        return 0.5
+    return float(np.clip(1.0 - 0.5 * (x - lo) / (hi - lo), 0.5, 1.0))
+
+
+def _badge(score):
+    return ("Excellent" if score >= 85 else "Good" if score >= 70
+            else "Fair" if score >= 50 else "Poor")
+
+
+def _score_from_dims(dims):
+    return round(100 * float(np.prod([np.clip(v, 0.5, 1.0) for v in dims.values()])))
+
+
+def _quality_dims_v1(M, texture_mode):
+    return {
+        "capture": min(_lin(M.get("SelectBestFrames", {}).get("kept"), 20, 60),
+                       _lin(M.get("ScoreImages", {}).get("median_sharpness"), 25, 100)),
+        "alignment": min(_lin(M.get("RunSfM", {}).get("registration_rate"), 0.40, 0.90),
+                         _lin(4.0 - (M.get("RunBundleAdjustment", {})
+                                     .get("mean_reprojection_error_px") or 4.0), 0, 2.5)),
+        "geometry": _lin(M.get("FuseDepthMaps", {}).get("points"), 15_000, 500_000),
+        "texture": {"mrf": 1.0, "vertex": 0.7}.get(texture_mode, 0.5),
+    }
+
+
+def _latest_mesh_quality(M):
+    for stage in ("DecimateMesh", "FillHoles", "CleanMesh"):
+        mq = M.get(stage, {}).get("mesh_quality")
+        if mq:
+            return mq
+    return {}
+
+
+def _mesh_integrity_score(M):
+    mq = _latest_mesh_quality(M)
+    if not mq:
+        return 1.0
+    score = 1.0
+    if not mq.get("watertight", True):
+        score = min(score, 0.82)
+    if not mq.get("winding_consistent", True):
+        score = min(score, 0.85)
+    if mq.get("components", 1) > 1:
+        score = min(score, _inv_lin(mq.get("components"), 1, 8))
+    if mq.get("boundary_edges", 0) > 0:
+        score = min(score, _inv_lin(mq.get("boundary_edges"), 0, 500))
+    if mq.get("nonmanifold_edges", 0) > 0:
+        score = min(score, _inv_lin(mq.get("nonmanifold_edges"), 0, 100))
+    if mq.get("degenerate_faces", 0) > 0:
+        score = min(score, _inv_lin(mq.get("degenerate_faces"), 0, 1000))
+    if mq.get("self_intersecting_pairs", 0) > 0:
+        score = min(score, _inv_lin(mq.get("self_intersecting_pairs"), 0, 2000))
+    if mq.get("edge_aspect_p95") is not None:
+        score = min(score, _inv_lin(mq.get("edge_aspect_p95"), 8, 40))
+    if mq.get("min_angle_deg_p05") is not None:
+        score = min(score, _lin(mq.get("min_angle_deg_p05"), 1, 12))
+    if mq.get("base_planarity_permille_diag") is not None:
+        score = min(score, _inv_lin(mq.get("base_planarity_permille_diag"), 0.5, 10))
+    return float(np.clip(score, 0.5, 1.0))
+
+
+def _geometry_dims_v2(M):
+    v1_geom = _lin(M.get("FuseDepthMaps", {}).get("points"), 15_000, 500_000)
+    spacing = M.get("GenerateMesh", {}).get("point_spacing_frac")
+    point_support = min(v1_geom, _inv_lin(spacing, 0.0015, 0.007)) if spacing else v1_geom
+    mesh_integrity = _mesh_integrity_score(M)
+    fidelity = _inv_lin(M.get("DecimateMesh", {}).get("mesh_cloud_fidelity_p95_frac"),
+                        0.0015, 0.015)
+    if M.get("DecimateMesh", {}).get("mesh_cloud_fidelity_p95_frac") is None:
+        fidelity = 1.0
+    return {
+        "point_support": point_support,
+        "mesh_integrity": mesh_integrity,
+        "mesh_cloud_fidelity": fidelity,
+        "geometry": min(point_support, mesh_integrity, fidelity),
+    }
+
+
+def _texture_dim_v2(M, texture_mode):
+    mode_score = {"mrf": 1.0, "vertex": 0.7}.get(texture_mode, 0.5)
+    coverage = M.get("GenerateTextures", {}).get("coverage", {})
+    face_ratio = coverage.get("textured_face_ratio")
+    coverage_score = _lin(face_ratio, 0.85, 0.99) if face_ratio is not None else 1.0
+    return float(np.clip(mode_score * coverage_score, 0.5, 1.0))
+
+
+def _quality_dims_v2(M, texture_mode):
+    dims = _quality_dims_v1(M, texture_mode)
+    geom = _geometry_dims_v2(M)
+    dims["geometry"] = geom["geometry"]
+    dims["texture"] = _texture_dim_v2(M, texture_mode)
+    return dims, {k: v for k, v in geom.items() if k != "geometry"}
+
+
 def _environment():
     """Runtime provenance: which image/library versions produced this output.
     Unpinned deps changing across image rebuilds made bisecting output
@@ -1578,23 +1792,20 @@ def _environment():
 
 def generate_quality_report(ctx: Ctx, status: str, error: dict | None):
     M = ctx.metrics
-    dims = {
-        "capture": min(_lin(M.get("SelectBestFrames", {}).get("kept"), 20, 60),
-                       _lin(M.get("ScoreImages", {}).get("median_sharpness"), 25, 100)),
-        "alignment": min(_lin(M.get("RunSfM", {}).get("registration_rate"), 0.40, 0.90),
-                         _lin(4.0 - (M.get("RunBundleAdjustment", {})
-                                     .get("mean_reprojection_error_px") or 4.0), 0, 2.5)),
-        "geometry": _lin(M.get("FuseDepthMaps", {}).get("points"), 15_000, 500_000),
-        "texture": {"mrf": 1.0, "vertex": 0.7}.get(ctx.texture_mode, 0.5),
-    }
-    score = round(100 * float(np.prod([np.clip(v, 0.5, 1.0) for v in dims.values()])))
-    badge = ("Excellent" if score >= 85 else "Good" if score >= 70
-             else "Fair" if score >= 50 else "Poor")
+    dims_v1 = _quality_dims_v1(M, ctx.texture_mode)
+    score_v1 = _score_from_dims(dims_v1)
+    dims_v2, geometry_detail = _quality_dims_v2(M, ctx.texture_mode)
+    score = _score_from_dims(dims_v2)
+    badge = _badge(score)
     gpu_stages = {"RunSfM", "RunDenseReconstruction", "FuseDepthMaps"}
     report = {
         "job_id": ctx.job_dir.name, "status": status, "input_type": ctx.input_type,
-        "tier": ctx.params.get("tier", "preview"), "score": score, "badge": badge,
-        "dimensions": dims, "stage_status": ctx.stage_status, "timings_s": ctx.timings,
+        "tier": ctx.params.get("tier", "preview"), "score_version": 2,
+        "score": score, "badge": badge, "dimensions": dims_v2,
+        "score_v1": score_v1, "badge_v1": _badge(score_v1),
+        "dimensions_v1": dims_v1, "dimensions_v2": dims_v2,
+        "dimension_details": {"geometry": geometry_detail},
+        "stage_status": ctx.stage_status, "timings_s": ctx.timings,
         "metrics": M, "warnings": ctx.warnings, "errors": ctx.errors, "error": error,
         "cost": {"wall_seconds": round(sum(ctx.timings.values()), 1),
                  "gpu_seconds": round(sum(v for k, v in ctx.timings.items()
@@ -1603,7 +1814,8 @@ def generate_quality_report(ctx: Ctx, status: str, error: dict | None):
     }
     jwrite(ctx.job_dir / "reports" / "quality.json", report)
     jwrite(ctx.job_dir / "reports" / "quality_user.json",
-           {"status": status, "score": score, "badge": badge, "warnings": ctx.warnings,
+           {"status": status, "score": score, "badge": badge, "score_version": 2,
+            "warnings": ctx.warnings,
             # Surfaced since the vertex-color fallback shipped a 91->64 texture
             # regression that only a human eyeball caught (audit Phase 0.5).
             "texture_mode": ctx.texture_mode,

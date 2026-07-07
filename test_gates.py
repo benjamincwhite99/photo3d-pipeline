@@ -18,7 +18,8 @@ from PIL import Image
 
 from reconstruction_pipeline import (
     Ctx, StageError, _drop_small_patches, _export_stl, _export_tri_target,
-    _poisson_depth_for, _print_transform, _transfer_highpoly_detail,
+    _depth_map_stats, _poisson_depth_for, _print_transform, _transfer_highpoly_detail,
+    _validate_depth_maps,
     generate_quality_report, jwrite, select_best_frames,
 )
 
@@ -112,19 +113,61 @@ def score_from_reference(job_id, texture_mode):
         ctx.input_type = q["input_type"]
         ctx.metrics = q["metrics"]
         ctx.texture_mode = texture_mode
-        return generate_quality_report(ctx, "complete", None)["score"], q["score"]
+        return generate_quality_report(ctx, "complete", None)["score_v1"], q["score"]
     finally:
         shutil.rmtree(job, ignore_errors=True)
 
 
 def test_reference_scores():
-    # The two known-good captures must keep scoring exactly what they shipped at.
+    # The two known-good captures must keep their legacy score exactly. Active
+    # score_v2 is allowed to move once new mesh-facing metrics are present.
     for job_id in ("phoenix01", "img1929"):
         if not (REPO / "outputs" / job_id / "reports" / "quality.json").exists():
             print(f"  (skipping {job_id}: reference outputs not present)")
             continue
         got, expected = score_from_reference(job_id, "mrf")
         assert got == expected, f"{job_id}: scored {got}, shipped {expected}"
+
+
+def test_score_v2_sees_mesh_and_texture_quality():
+    job = Path(tempfile.mkdtemp(prefix="score_v2_"))
+    try:
+        ctx = Ctx(job, {"tier": "preview"})
+        ctx.input_type = "video"
+        ctx.texture_mode = "mrf"
+        ctx.metrics = {
+            "ScoreImages": {"median_sharpness": 150},
+            "SelectBestFrames": {"kept": 100},
+            "RunSfM": {"registration_rate": 1.0},
+            "RunBundleAdjustment": {"mean_reprojection_error_px": 0.5},
+            "FuseDepthMaps": {"points": 700_000},
+            "GenerateMesh": {"point_spacing_frac": 0.001},
+            "DecimateMesh": {
+                "mesh_cloud_fidelity_p95_frac": 0.02,
+                "mesh_quality": {
+                    "watertight": False,
+                    "winding_consistent": True,
+                    "components": 1,
+                    "boundary_edges": 120,
+                    "nonmanifold_edges": 0,
+                    "degenerate_faces": 0,
+                    "self_intersecting_pairs": 0,
+                    "edge_aspect_p95": 6,
+                    "min_angle_deg_p05": 15,
+                },
+            },
+            "GenerateTextures": {
+                "coverage": {"textured_face_ratio": 0.50, "largest_patch_face_frac": 0.01}
+            },
+        }
+        report = generate_quality_report(ctx, "complete", None)
+        assert report["score_version"] == 2
+        assert report["score_v1"] == 100, report
+        assert report["score"] < report["score_v1"], report
+        assert report["dimensions"]["geometry"] < 1.0, report["dimensions"]
+        assert report["dimensions"]["texture"] < 1.0, report["dimensions"]
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
 
 
 def test_drop_small_patches():
@@ -239,6 +282,34 @@ def test_poisson_depth_chooser():
     assert _poisson_depth_for(1 / 100000, 1.0, 10) == 11  # hard cap
     assert _poisson_depth_for(0.0, 1.0, 9) == 9
     assert _poisson_depth_for(float("nan"), 1.0, 9) == 9
+
+
+def _write_colmap_depth(path, values):
+    values = np.asarray(values, dtype=np.float32)
+    h, w = values.shape
+    path.write_bytes(f"{w}&{h}&1&".encode("ascii") + values.T.tobytes(order="F"))
+
+
+def test_depth_map_validation():
+    d = Path(tempfile.mkdtemp(prefix="depthbin_"))
+    try:
+        good = d / "good.jpg.geometric.bin"
+        bad = d / "bad.jpg.geometric.bin"
+        _write_colmap_depth(good, np.linspace(1.0, 2.0, 100, dtype=np.float32).reshape(10, 10))
+        _write_colmap_depth(bad, np.zeros((10, 10), dtype=np.float32))
+
+        g = _depth_map_stats(good)
+        assert g["valid_pixel_ratio"] == 1.0 and not g["degenerate"], g
+        b = _depth_map_stats(bad)
+        assert b["valid_pixel_ratio"] == 0.0 and b["degenerate"], b
+
+        panel = _validate_depth_maps([good, bad])
+        assert panel["depth_maps_sampled"] == 2, panel
+        assert panel["sampled_valid_depth_maps"] == 1, panel
+        assert panel["sampled_degenerate_depth_maps"] == 1, panel
+        assert panel["depth_valid_pixel_ratio_p50"] == 0.5, panel
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_stl_normalization():
@@ -380,9 +451,10 @@ if __name__ == "__main__":
     for fn in (test_happy_path, test_relative_floor_capped_at_absolute_sharp,
                test_e201_blur_reject, test_phash_dedup_and_e202,
                test_cap_thinning, test_clip_hi_rejected, test_reference_scores,
+               test_score_v2_sees_mesh_and_texture_quality,
                test_drop_small_patches, test_adaptive_export_target,
                test_detail_transfer, test_coherence_gate, test_poisson_depth_chooser,
-               test_stl_normalization, test_stl_repair_ladder,
+               test_depth_map_validation, test_stl_normalization, test_stl_repair_ladder,
                test_mesh_quality_metrics, test_base_planarity, test_texture_coverage):
         fn()
         print(f"ok  {fn.__name__}")
