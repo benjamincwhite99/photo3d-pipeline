@@ -102,12 +102,19 @@ COLMAP or OpenMVS here); Open3D screened Poisson with density trim + RAM-guarded
 quadric decimation tiers (§8); OpenMVS TextureMesh MRF texturing with atlas tiers (§9);
 GLB preview with 25MB cap, gated STL, OBJ zip, PLY, all-formats bundle (§13); per-stage
 logs/manifests/timings, manifest-based resume, transient-retry with degradation ladder
-(§4/§14); composite quality score + capture-language error messages (§11/§15).
+(§4/§14); composite quality score + capture-language error messages (§11/§15); rembg
+masks + point-cloud visibility carving + RANSAC support-plane cut (§8) — **local worker
+only**, SAM2 boundary refinement on top of rembg's localization (2026-07-04): rembg finds
+the object roughly, SAM2 (box-prompted from rembg's own bbox) tightens the boundary;
+falls back to rembg alone when SAM2/CUDA aren't available (Modal doesn't bundle it yet —
+`reconstruction_pipeline.py` degrades gracefully either way).
 
 **Best-effort / not yet implemented** (all flagged in code with `ponytail:` comments or
 warnings): GLOMAP (incremental mapper only — the spec's sanctioned fallback); pass-2
 local-best-frame video re-decode, optical-flow motion analysis, E203 pure-rotation
-detection (§6); SAM2/rembg masks + mask-based carving + support-plane cut (§8);
+detection (§6); face-level mask carving in `RemoveArtifacts` (disabled on purpose — see
+`SESSION-NOTES-2026-07-02.md` — aggressive carving scrambled textures on rembg-quality
+masks; revisit now that SAM2 masks exist, but don't re-enable on a hunch, measure first);
 Gaussian splats (§10 — spec says v1.x, don't block MVP); OpenMVS RefineMesh; xatlas
 re-bake + normal-map baking (uses the TextureMesh atlas directly); gltfpack
 meshopt/KTX2 compression and thumbnail renders; FBX/USDZ (badged unavailable);
@@ -148,7 +155,10 @@ Every failure still writes `reports/quality.json`, `reports/job.json`, and stage
 2. Texture from original-resolution frames + xatlas re-bake + normal-map baking (§8/§9)
    — the biggest download-quality lever.
 3. gltfpack (meshopt+KTX2) for the preview GLB; thumbnail/poster renders.
-4. GenerateMasks (rembg → SAM2) + mask carving + support-plane cut — biggest cleanup win.
+4. ~~GenerateMasks (rembg → SAM2)~~ done (local worker, 2026-07-04) + mask carving +
+   support-plane cut — biggest cleanup win. Next: measure whether SAM2-quality masks
+   now justify re-enabling face-level carving in `RemoveArtifacts` (parked, not yet
+   revisited).
 5. Gaussian splat branch (gsplat) + splat-only rescue for shiny/thin objects (§10).
 6. Split stages into separate Modal functions per resource lane (§4) — the manifest
    discipline is already in place, so this is wiring, not redesign.

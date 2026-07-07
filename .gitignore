@@ -9,3 +9,11 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
+# model weights (re-downloaded by the worker/image build, not source)
+checkpoints/
+# OpenMVS auto-logs (written to whatever cwd it's invoked from, not always jobs/)
+TextureMesh-*.log
+DensifyPointCloud-*.log
+ReconstructMesh-*.log
+RefineMesh-*.log
+InterfaceCOLMAP-*.log

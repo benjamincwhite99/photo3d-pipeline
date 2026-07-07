@@ -177,3 +177,133 @@ resource bug.
 - No local job queue/orchestrator exists yet (design doc §4's SQLite +
   lane-semaphore dispatcher is Modal-only territory today) — everything
   above was run as one-off manual CLI invocations.
+
+## SAM2 mask refinement — 2026-07-04
+
+Implemented the "SAM2 masks (replaces rembg)" item every session-notes file
+had flagged since 2026-07-02, on the local worker only. Full detail of the
+design reasoning is in code comments (`_sam2_refine` docstring in
+`reconstruction_pipeline.py`); summary here.
+
+**Stack:** PyTorch 2.12.1+cu132 + torchvision 0.27.1+cu132 (needed the cu132
+wheel index specifically for sm_120/Blackwell — same build-tax pattern as
+COLMAP), SAM2 installed from Meta's official `facebookresearch/sam2` repo
+pinned to commit `2b90b9f` (Apache 2.0; rejected an unofficial third-party
+PyPI mirror of the same name for provenance reasons), `sam2.1_hiera_tiny`
+checkpoint (fastest variant, comfortably inside the design doc's own
+20-60s/120-frame budget for this stage).
+
+**Prompting strategy — the actual design decision, found empirically, not
+assumed:**
+1. *Single center-point prompt* (the naive first guess): failed badly —
+   0.91% mask area, ~0 IoU against rembg on the test frame. A point is too
+   ambiguous; SAM2 grabbed a sub-part, not the object.
+2. *Fixed central box* (8-92% of frame, "keep the object centered" per the
+   capture guidance already in the docs): looked good on frame 1 (0.69 IoU)
+   but **mis-segmented 2 of 6 sampled frames** (IoU ~0.0003) with zero
+   correlation between confidence score and correctness — the object doesn't
+   stay perfectly centered through an orbit, and a fixed box has no way to
+   know that.
+3. *rembg's own mask bbox as the SAM2 box prompt* (rembg localizes per-frame,
+   SAM2 refines the boundary): 0.55-0.97 IoU across all 8 sampled frames,
+   confidence score cleanly tracking actual quality (the one weaker frame,
+   0.55 IoU, also scored lowest). This is the shipped approach — matches the
+   "rembg → SAM2" arrow notation already in `README.md`'s roadmap, which in
+   hindsight was the intended reading all along (rembg feeds SAM2, not "swap
+   one for the other").
+
+`_sam2_refine` also gates on the result: score < 0.5 or area ratio outside
+0.3-3.0× rembg's own area falls back to the raw rembg mask for that frame —
+the same guard style that would have caught strategy #2's failures.
+
+**Result on real data** (phoenix, preview tier, resumed from cached dense
+reconstruction): `GenerateMasks` 28.0s for 100 frames (well inside budget),
+median SAM2 confidence 0.96, final score held at 91/100 "Excellent" (no
+regression), `RemoveArtifacts` 501 components vs. the pre-SAM2 baseline's 484
+(expected small variance, not a regression signal by itself).
+
+**Deliberately not done:** re-enabling face-level mask carving in
+`RemoveArtifacts` (still disabled per the 2026-07-02 "ponytail" comment — that
+was parked specifically pending SAM2-quality masks, which now exist, but the
+docs' own instruction was "measure, don't assume" and this session didn't
+measure that specific change). Also left `pipeline_modal.py` un-synced on
+purpose (user's call): the local worker's `reconstruction_pipeline.py`
+already degrades to rembg-only when SAM2/CUDA aren't present, so Modal
+keeps working unchanged; adding ~3-4GB of torch/SAM2 to the Modal image is a
+real image-size/build-cost tradeoff for that environment specifically, and
+untestable from this session (no Modal access) — better done deliberately
+later than guessed at now.
+
+## Visual QA on the phoenix full-tier render, and a parked mesh-repair item — 2026-07-04
+
+Ben opened `model_hq.glb` in a real glTF viewer (not Quick Look/Preview —
+correct per this doc's own repeated warning) and flagged two visible issues:
+a ragged/torn-looking base, and blotchy texture patches on the body.
+
+**Blotchy texture — investigated, no fix identified.** `TextureMesh`'s
+`--global-seam-leveling`/`--local-seam-leveling` already default to `1`
+(on) — the current invocation not passing them explicitly isn't a gap.
+Measured 14,438 texture patches for only 512,006 faces (~35 faces/patch,
+heavily fragmented); tried `--cost-smoothness-ratio 0.02` (default 0.1,
+lower = more compact patches per OpenMVS's own docs) and it barely moved
+(14,209 patches) — ruled out as the lever. Most likely explanation left
+unconfirmed: this level of fragmentation is intrinsic to the object's real
+geometric complexity (wings/feathers create constant view-visibility
+transitions across the surface), not a misconfigured setting. No further
+investigation this session; would need per-patch coverage/view-quality data
+(not currently tracked anywhere in the pipeline — see below) to actually
+confirm.
+
+**Ragged base — real root cause found, fix attempted and parked.**
+`RemoveArtifacts`/`fill_holes()` has no plane-constrained "cap the base"
+step; the exposed opening from `_cut_support_plane`'s cut gets sealed by
+generic `pymeshfix` repair only, which produces an organic (non-flat)
+closing surface rather than a clean cut — exactly matching what's visible.
+The design doc calls this out as a real, never-built feature ("optional flat
+base-closing for objects... makes STL possible and looks intentional").
+
+Attempted a hand-rolled fix (trace the boundary loop lying on the RANSAC
+support plane, cap it with a flat centroid-fan) and hit real complexity,
+each diagnosed with real data before moving on rather than guessed at:
+- `trimesh`'s `Path3D.outline().entities[i].points` do **not** reliably
+  index into `mesh.vertices` despite `outline().vertices` matching its shape
+  — building the boundary graph from those indices silently produced zero
+  loops. Fixed by deriving boundary edges directly from mesh topology instead
+  (`trimesh.grouping.group_rows(mesh.edges_sorted, require_count=1)`).
+- Naively capping *every* coordinate-based loop from `Path3D.discrete`
+  (creating new vertex copies for the cap ring, relying on `merge_vertices()`
+  to weld them to the existing boundary) left the mesh non-watertight —
+  paired duplicate boundary loops showed up post-cap, meaning the weld
+  silently failed. Fixed by reusing the *original* mesh vertex indices for
+  the cap ring (only the centroid is a new vertex) — guarantees an exact
+  seam with no float-tolerance merge step at all.
+- The raw boundary-edge graph on this mesh is messy: 160 vertices belong to
+  isolated single-edge noise fragments (degenerate slivers, not real holes)
+  alongside 1 genuine closed loop pre-cut. Connected-components-of-boundary-
+  edges + "every vertex in the component has degree exactly 2" cleanly
+  separates real loops from noise — validated: found exactly 1 real loop
+  matching `Path3D.discrete`'s own count, ignored all 80 noise fragments.
+- **Where it stayed stuck:** after the plane cut itself (not just the
+  pre-existing pre-cut hole), the cut produces *multiple* small holes at
+  separate ground-contact points (wings/feet), and where two of those holes'
+  boundaries touch or share a vertex, the degree-2 filter rejects the whole
+  merged component — correctly avoiding a bad cap, but under-capping real
+  loops as a side effect. 7 of the resulting boundary loops (up to 284
+  vertices) were left unaddressed at the point this was parked.
+
+**Decision (Ben, 2026-07-04):** stop here. The existing MeshFix-based repair
+is watertight and functional, just not flat at the base — not a regression,
+not broken, only less clean than it could be. Properly handling the
+junction-vertex case needs either much more boundary-topology bookkeeping or
+a switch to a proper mesh-clipping/boolean approach (e.g. an actual plane
+intersection via a mesh boolean library) instead of hand-rolled loop tracing
+— real scope, not a quick tune. Revisit as a dedicated task, not a
+side-quest off a viewer screenshot.
+
+**Follow-up worth doing first, cheaper than either of the above:** neither
+per-face texture coverage nor per-patch view-quality is tracked anywhere in
+this pipeline, despite the design doc's own pseudocode calling for a
+`coverage = textured_face_ratio()` check (§9, E501 gate). Adding that metric
+would turn "the texture looks blotchy" from a screenshot-driven guess into
+an actual measurement, and is far cheaper than either mesh-topology
+investigation above.

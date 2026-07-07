@@ -505,8 +505,65 @@ def fuse_depth_maps(ctx: Ctx):
     return {"outputs": ["dense/fused.ply", "dense/fusion_stats.json"], "points": n}
 
 
+def _sam2_predictor():
+    """Lazy-load the SAM2 image predictor once per job. Returns None if
+    unavailable (checkpoint missing, no CUDA, deps not installed) so callers
+    fall back to rembg alone -- same optional-enhancement pattern as OpenMVS's
+    TextureMesh fallback to vertex colors."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        from sam2.build_sam import build_sam2
+        from sam2.sam2_image_predictor import SAM2ImagePredictor
+        ckpt = Path(__file__).parent / "checkpoints" / "sam2.1_hiera_tiny.pt"
+        if not ckpt.exists():
+            return None
+        model = build_sam2("configs/sam2.1/sam2.1_hiera_t.yaml", str(ckpt), device="cuda")
+        return SAM2ImagePredictor(model)
+    except Exception:
+        return None
+
+
+def _sam2_refine(predictor, img_rgb, rembg_mask, pad=0.06):
+    """Box-prompt SAM2 with rembg's own mask bounding box: rembg localizes the
+    object roughly, SAM2 tightens the boundary. Measured (2026-07-04, phoenix
+    capture): a *fixed* central box alone mis-segments ~1/3 of frames -- the
+    object doesn't stay centered through an orbit -- but SAM2 prompted with
+    rembg's own bbox got 0.55-0.97 IoU against rembg across all sampled
+    frames, with predicted score cleanly tracking quality (the one low-IoU
+    frame also scored lowest). Falls back to the raw rembg mask when SAM2's
+    refinement isn't confident or diverges wildly in area -- same guard logic
+    that caught the fixed-box failure mode in testing.
+    """
+    ys, xs = np.where(rembg_mask)
+    if len(xs) == 0:
+        return rembg_mask, None
+    h, w = rembg_mask.shape
+    x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
+    bw, bh = x1 - x0, y1 - y0
+    box = np.array([max(0, x0 - pad * bw), max(0, y0 - pad * bh),
+                     min(w, x1 + pad * bw), min(h, y1 + pad * bh)])
+    import torch
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        predictor.set_image(img_rgb)
+        masks, scores, _ = predictor.predict(box=box, multimask_output=True)
+    best_i = int(np.argmax(scores))
+    best, score = masks[best_i].astype(bool), float(scores[best_i])
+    area_ratio = best.mean() / max(rembg_mask.mean(), 1e-6)
+    if score < 0.5 or not (0.3 < area_ratio < 3.0):
+        return rembg_mask, score  # low-confidence or wildly-diverged: don't trust it
+    return best, score
+
+
 def generate_masks(ctx: Ctx):
-    """Per-frame object masks (section 2 stage 12; rembg per the spec's MVP choice).
+    """Per-frame object masks (section 2 stage 12). rembg (u2net) does the
+    per-frame subject localization the spec's MVP always used; when SAM2 is
+    available (checkpoint present, CUDA up) it refines rembg's boundary per
+    _sam2_refine, addressing the "blobby rembg masks" complaint the carve
+    logic was deliberately never hardened against (see the ponytail comments
+    in remove_artifacts/_drop_small_patches) without touching that carve code
+    at all -- better masks in, same conservative carving.
 
     ponytail: runs on the *undistorted* dense-workspace images (after
     RunDenseReconstruction) instead of the spec's post-NormalizeImages slot — the
@@ -519,19 +576,35 @@ def generate_masks(ctx: Ctx):
     ws_images = ctx.job_dir / "dense" / "workspace" / "images"
     masks = ctx.d("masks")
     session = new_session("u2net")
-    areas = {}
+    sam2 = _sam2_predictor()
+    areas, sam2_scores = {}, []
     for f in sorted(ws_images.glob("*.jpg")):
-        m = remove(Image.open(f), session=session, only_mask=True)
-        m.save(masks / f"{f.stem}.png")
-        areas[f.stem] = float(np.asarray(m).mean() / 255.0)
+        rembg_mask = np.asarray(remove(Image.open(f), session=session, only_mask=True)) > 127
+        final_mask = rembg_mask
+        if sam2 is not None:
+            try:
+                img_rgb = np.array(Image.open(f).convert("RGB"))
+                final_mask, score = _sam2_refine(sam2, img_rgb, rembg_mask)
+                if score is not None:
+                    sam2_scores.append(score)
+            except Exception as e:
+                (ctx.d("logs") / "GenerateMasks.log").open("a").write(
+                    f"\nSAM2 refine failed on {f.name}, used rembg mask: {e}\n")
+        Image.fromarray((final_mask * 255).astype(np.uint8)).save(masks / f"{f.stem}.png")
+        areas[f.stem] = float(final_mask.mean())
     med = float(np.median(list(areas.values()))) if areas else 0.0
     usable = 0.02 < med < 0.95  # spec's subject-not-found bounds
     if not usable:
         ctx.warn("We couldn't clearly separate the object from the background; results "
                  "may include background geometry.")
-    jwrite(masks / "mask_stats.json", {"median_area": med, "usable": usable, "areas": areas})
-    return {"outputs": ["masks/"], "n_masks": len(areas), "median_area": med,
-            "usable": usable}
+    mode = "rembg+sam2" if sam2 is not None else "rembg"
+    jwrite(masks / "mask_stats.json", {"median_area": med, "usable": usable, "areas": areas,
+                                        "mode": mode})
+    result = {"outputs": ["masks/"], "n_masks": len(areas), "median_area": med,
+              "usable": usable, "mode": mode}
+    if sam2_scores:
+        result["sam2_median_score"] = float(np.median(sam2_scores))
+    return result
 
 
 # --------------------------------------------------------------------------- #

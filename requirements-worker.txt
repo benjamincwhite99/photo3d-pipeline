@@ -15,3 +15,13 @@ onnxruntime==1.27.0
 pycolmap==4.1.0
 pymeshfix==0.18.1
 matplotlib==3.9.4
+
+# SAM2 mask refinement (optional: reconstruction_pipeline.py falls back to
+# rembg alone if these aren't installed or no CUDA is present). Needs the
+# CUDA 13.2 wheel index for sm_120/Blackwell:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+torch==2.12.1+cu132
+torchvision==0.27.1+cu132
+# pinned to facebookresearch/sam2@2b90b9f; also download the checkpoint:
+#   wget -P checkpoints https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4

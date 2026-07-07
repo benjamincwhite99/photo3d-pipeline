@@ -94,6 +94,25 @@ pip install -r requirements-worker.txt
 python -c "from rembg import new_session; new_session('u2net')"   # pre-download weights (~170MB)
 ```
 
+`requirements-worker.txt` includes torch/torchvision/SAM2 for mask refinement
+(§8 background removal) — pip can't resolve the `+cu132` local version alone,
+so install those three lines with the extra index explicitly:
+
+```bash
+pip install torch==2.12.1+cu132 torchvision==0.27.1+cu132 \
+  --index-url https://download.pytorch.org/whl/cu132
+pip install git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4
+mkdir -p checkpoints && wget -P checkpoints \
+  https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+```
+
+This is optional — `GenerateMasks` falls back to rembg alone if torch/SAM2/the
+checkpoint aren't present or CUDA isn't available, same graceful-degradation
+pattern as the OpenMVS→vertex-color fallback. Use whatever `cuXXX` wheel index
+matches your installed CUDA toolkit if it's not 13.2 (`pip index versions
+torch` won't show local +cu tags; check https://download.pytorch.org/whl/torch/
+for what's available).
+
 ## 7. Run + verify
 
 ```bash
