@@ -155,14 +155,16 @@ the shared repo path. `test_gates.py` passes in the Linux worker venv.
 and `requirements-worker.txt` now pins it for the worker image. Phoenix preview
 baseline variance is pinned in `eval/variance-phoenix-preview.json` from three
 local WSL runs: r0 1531s, r1 1600s, r2 1522s; inter-run chamfer p95 is 12.734,
-40.695, and 37.045 permille of diag. Regression pinning is next.
+40.695, and 37.045 permille of diag. `eval_regression.py --pin-from-variance`
+now pins `eval/baselines/phoenix-preview.json` from that envelope so the
+completed preview runs are not repeated.
 
 **Next operator sequence:**
 1. Commit the worker dependency pin, phoenix variance envelope, and this plan
    update; leave `IMG_1901.MOV` and `IMG_1929.MOV` untracked.
-2. Run `eval_regression.py` locally in WSL to pin/refresh baselines before
-   accepting any profile. If it expands beyond phoenix, confirm sneaker and
-   print-tier references complete cleanly.
+2. Pin/run only the missing regression references before accepting any profile:
+   run `phoenix-print` and `sneaker-preview` locally in WSL, but do not repeat
+   `phoenix-preview` unless intentionally checking regression drift.
 3. Run profile sweeps one variable family at a time:
    `--dense-profile patchmatch_detail`, `patchmatch_strict`, then
    `fusion_strict`; compare with `eval_compare.py --chamfer`.
