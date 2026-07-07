@@ -140,27 +140,33 @@ Rule inherited from the audit: **measurement is the gate for every phase** — t
 
 ### Phase 2 — Geometry ladder I: cheap wins in the existing stack (all A/B'd via harness)
 
-**Phase 2 implementation status (2026-07-07):** experiment scaffolding is now
-implemented locally but not committed yet. The pipeline has safe-default params
-for `dense_profile`, `sam2_carve_profile`, `base_cap`, and `coverage_selection`;
+**Phase 2 implementation status (2026-07-07):** experiment scaffolding is
+committed and pushed in `f284ce1`. The pipeline has safe-default params for
+`dense_profile`, `sam2_carve_profile`, `base_cap`, and `coverage_selection`;
 `quality.json` records active profiles; CLI, Modal local entrypoint, GUI API, and
 the eval harness can pass the same profile flags. Current defaults preserve the
-production path. `base_cap=auto` is optional and warn/fallback-only until
-`manifold3d` is verified on the worker. `coverage_selection=flow_bins` is
-record-only for now so it cannot contaminate the 2.1 dense-profile sweep.
+production path. `base_cap=auto` is optional and warn/fallback-only.
+`coverage_selection=flow_bins` is record-only for now so it cannot contaminate
+the 2.1 dense-profile sweep.
+
+**Local worker status (2026-07-07):** WSL Ubuntu worker access is confirmed via
+the shared repo path. `test_gates.py` passes in the Linux worker venv.
+`manifold3d==3.5.2` installs/imports successfully on Python 3.11 in that venv,
+and `requirements-worker.txt` now pins it for the worker image. Phoenix preview
+baseline variance is pinned in `eval/variance-phoenix-preview.json` from three
+local WSL runs: r0 1531s, r1 1600s, r2 1522s; inter-run chamfer p95 is 12.734,
+40.695, and 37.045 permille of diag. Regression pinning is next.
 
 **Next operator sequence:**
-1. Commit the Phase 2 scaffolding once reviewed; leave `IMG_1901.MOV`,
-   `IMG_1929.MOV`, and this plan file decision explicit rather than `git add -A`.
-2. On the actual worker environment, run the full `test_gates.py` suite and
-   verify `manifold3d` import/wheel support before any `base_cap=auto` run.
-3. Pin/refresh eval baselines before accepting any profile: confirm
-   `IMG_1901.MOV=phoenix` and `IMG_1929.MOV=sneaker`, run the phoenix-preview
-   variance envelope, then run regression baselines.
-4. Run profile sweeps one variable family at a time:
+1. Commit the worker dependency pin, phoenix variance envelope, and this plan
+   update; leave `IMG_1901.MOV` and `IMG_1929.MOV` untracked.
+2. Run `eval_regression.py` locally in WSL to pin/refresh baselines before
+   accepting any profile. If it expands beyond phoenix, confirm sneaker and
+   print-tier references complete cleanly.
+3. Run profile sweeps one variable family at a time:
    `--dense-profile patchmatch_detail`, `patchmatch_strict`, then
    `fusion_strict`; compare with `eval_compare.py --chamfer`.
-5. Only after 2.1 settles, run `--sam2-carve-profile sam2_tight` /
+4. Only after 2.1 settles, run `--sam2-carve-profile sam2_tight` /
    `sam2_aggressive`; then test `--base-cap auto`; defer true coverage-aware
    selection implementation until these geometry experiments are attributed.
 

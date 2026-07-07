@@ -1,0 +1,984 @@
+{
+  "name": "phoenix-preview",
+  "input": "IMG_1901.MOV",
+  "tier": "preview",
+  "runs": 3,
+  "profiles": {
+    "dense_profile": "default",
+    "sam2_carve_profile": "off",
+    "base_cap": "off",
+    "coverage_selection": "off"
+  },
+  "job_dirs": [
+    "/home/ben/photo3d-pipeline/jobs/eval/phoenix-preview-r0",
+    "/home/ben/photo3d-pipeline/jobs/eval/phoenix-preview-r1",
+    "/home/ben/photo3d-pipeline/jobs/eval/phoenix-preview-r2"
+  ],
+  "metric_spread": {
+    "CleanMesh.faces_removed": {
+      "mean": 119.0,
+      "min": 94.0,
+      "max": 164.0,
+      "spread": 70.0,
+      "spread_rel": 0.5882352941176471
+    },
+    "CleanMesh.mesh_quality.boundary_edges": {
+      "mean": 242.66666666666666,
+      "min": 198.0,
+      "max": 311.0,
+      "spread": 113.0,
+      "spread_rel": 0.46565934065934067
+    },
+    "CleanMesh.mesh_quality.boundary_loops": {
+      "mean": 118.66666666666667,
+      "min": 94.0,
+      "max": 164.0,
+      "spread": 70.0,
+      "spread_rel": 0.5898876404494382
+    },
+    "CleanMesh.mesh_quality.components": {
+      "mean": 512.6666666666666,
+      "min": 391.0,
+      "max": 735.0,
+      "spread": 344.0,
+      "spread_rel": 0.6710013003901171
+    },
+    "CleanMesh.mesh_quality.degenerate_faces": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "CleanMesh.mesh_quality.edge_aspect_p95": {
+      "mean": 11.920000000000002,
+      "min": 11.71,
+      "max": 12.13,
+      "spread": 0.41999999999999993,
+      "spread_rel": 0.03523489932885905
+    },
+    "CleanMesh.mesh_quality.lap_residual_per_edge": {
+      "mean": 0.35650333333333334,
+      "min": 0.35371,
+      "max": 0.36204,
+      "spread": 0.008329999999999949,
+      "spread_rel": 0.023365840431599373
+    },
+    "CleanMesh.mesh_quality.min_angle_deg_p05": {
+      "mean": 4.524333333333334,
+      "min": 4.445,
+      "max": 4.606,
+      "spread": 0.1609999999999996,
+      "spread_rel": 0.035585353274883866
+    },
+    "CleanMesh.mesh_quality.min_angle_deg_p50": {
+      "mean": 35.385333333333335,
+      "min": 35.066,
+      "max": 35.56,
+      "spread": 0.4939999999999998,
+      "spread_rel": 0.01396058630694449
+    },
+    "CleanMesh.mesh_quality.nonmanifold_edges": {
+      "mean": 205.66666666666666,
+      "min": 149.0,
+      "max": 289.0,
+      "spread": 140.0,
+      "spread_rel": 0.6807131280388979
+    },
+    "CleanMesh.mesh_quality.tris": {
+      "mean": 695758.0,
+      "min": 664814.0,
+      "max": 745597.0,
+      "spread": 80783.0,
+      "spread_rel": 0.11610789958577551
+    },
+    "CleanMesh.mesh_quality.verts": {
+      "mean": 348712.0,
+      "min": 333026.0,
+      "max": 374042.0,
+      "spread": 41016.0,
+      "spread_rel": 0.11762141824772306
+    },
+    "CleanMesh.mesh_quality.watertight": {
+      "values": [
+        false,
+        false,
+        false
+      ],
+      "stable": true
+    },
+    "CleanMesh.mesh_quality.wave_amp_permille_diag": {
+      "mean": 1.8004666666666667,
+      "min": 1.7614,
+      "max": 1.8676,
+      "spread": 0.10619999999999985,
+      "spread_rel": 0.05898470766838219
+    },
+    "CleanMesh.mesh_quality.winding_consistent": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "CleanMesh.tris": {
+      "mean": 695758.0,
+      "min": 664814.0,
+      "max": 745597.0,
+      "spread": 80783.0,
+      "spread_rel": 0.11610789958577551
+    },
+    "DecimateMesh.detail_frac": {
+      "mean": 0.36556666666666665,
+      "min": 0.3421,
+      "max": 0.4011,
+      "spread": 0.059,
+      "spread_rel": 0.16139327072125467
+    },
+    "DecimateMesh.detail_mean_offset_frac": {
+      "mean": 2.3790097368316088e-05,
+      "min": 2.2657283583655355e-05,
+      "max": 2.513257436513632e-05,
+      "spread": 2.475290781480965e-06,
+      "spread_rel": 0.10404710595163785
+    },
+    "DecimateMesh.detail_moved_frac": {
+      "mean": 0.9994000000000001,
+      "min": 0.9989,
+      "max": 0.9999,
+      "spread": 0.0010000000000000009,
+      "spread_rel": 0.0010006003602161305
+    },
+    "DecimateMesh.detail_p95_offset_frac": {
+      "mean": 5.8780314650840115e-05,
+      "min": 5.755742239075891e-05,
+      "max": 6.116578095183914e-05,
+      "spread": 3.608358561080231e-06,
+      "spread_rel": 0.06138719369765501
+    },
+    "DecimateMesh.export": {
+      "mean": 519353.3333333333,
+      "min": 505262.0,
+      "max": 540688.0,
+      "spread": 35426.0,
+      "spread_rel": 0.06821175051024993
+    },
+    "DecimateMesh.export_target": {
+      "mean": 519353.6666666667,
+      "min": 505263.0,
+      "max": 540688.0,
+      "spread": 35425.0,
+      "spread_rel": 0.06820978126016888
+    },
+    "DecimateMesh.mesh_cloud_fidelity_mean_frac": {
+      "mean": 0.0019515867866769952,
+      "min": 0.001882705778496005,
+      "max": 0.0020518610787992834,
+      "spread": 0.00016915530030327838,
+      "spread_rel": 0.08667577658245083
+    },
+    "DecimateMesh.mesh_cloud_fidelity_p50_frac": {
+      "mean": 0.001315643817403926,
+      "min": 0.0012823596715697877,
+      "max": 0.0013806835544849284,
+      "spread": 9.832388291514072e-05,
+      "spread_rel": 0.07473442402454854
+    },
+    "DecimateMesh.mesh_cloud_fidelity_p95_frac": {
+      "mean": 0.0052945014416737055,
+      "min": 0.005119755513532584,
+      "max": 0.005543397821579359,
+      "spread": 0.00042364230804677484,
+      "spread_rel": 0.0800155241647932
+    },
+    "DecimateMesh.mesh_quality.boundary_edges": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "DecimateMesh.mesh_quality.boundary_loops": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "DecimateMesh.mesh_quality.components": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "DecimateMesh.mesh_quality.degenerate_faces": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "DecimateMesh.mesh_quality.edge_aspect_p95": {
+      "mean": 2.28,
+      "min": 2.23,
+      "max": 2.31,
+      "spread": 0.08000000000000007,
+      "spread_rel": 0.03508771929824565
+    },
+    "DecimateMesh.mesh_quality.lap_residual_per_edge": {
+      "mean": 0.18500999999999998,
+      "min": 0.17402,
+      "max": 0.1934,
+      "spread": 0.01937999999999998,
+      "spread_rel": 0.10475109453543043
+    },
+    "DecimateMesh.mesh_quality.min_angle_deg_p05": {
+      "mean": 23.63433333333333,
+      "min": 23.131,
+      "max": 24.443,
+      "spread": 1.3120000000000012,
+      "spread_rel": 0.05551246068572562
+    },
+    "DecimateMesh.mesh_quality.min_angle_deg_p50": {
+      "mean": 41.85633333333333,
+      "min": 41.705,
+      "max": 42.13,
+      "spread": 0.42500000000000426,
+      "spread_rel": 0.010153779993469827
+    },
+    "DecimateMesh.mesh_quality.nonmanifold_edges": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "DecimateMesh.mesh_quality.self_intersecting_pairs": {
+      "mean": 608.3333333333334,
+      "min": 278.0,
+      "max": 859.0,
+      "spread": 581.0,
+      "spread_rel": 0.9550684931506849
+    },
+    "DecimateMesh.mesh_quality.tris": {
+      "mean": 519353.3333333333,
+      "min": 505262.0,
+      "max": 540688.0,
+      "spread": 35426.0,
+      "spread_rel": 0.06821175051024993
+    },
+    "DecimateMesh.mesh_quality.verts": {
+      "mean": 259457.33333333334,
+      "min": 252419.0,
+      "max": 270072.0,
+      "spread": 17653.0,
+      "spread_rel": 0.06803816170160283
+    },
+    "DecimateMesh.mesh_quality.watertight": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "DecimateMesh.mesh_quality.wave_amp_permille_diag": {
+      "mean": 1.9819666666666667,
+      "min": 1.8722,
+      "max": 2.0729,
+      "spread": 0.2007000000000001,
+      "spread_rel": 0.10126305521451762
+    },
+    "DecimateMesh.mesh_quality.winding_consistent": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "DecimateMesh.preview": {
+      "mean": 100000.0,
+      "min": 100000.0,
+      "max": 100000.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "ExtractVideoFrames.candidates": {
+      "mean": 198.0,
+      "min": 198.0,
+      "max": 198.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "ExtractVideoFrames.fps": {
+      "mean": 6.0,
+      "min": 6.0,
+      "max": 6.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "FillHoles.mesh_quality.base_planarity_permille_diag": {
+      "mean": 2.6419333333333337,
+      "min": 1.8605,
+      "max": 3.0396,
+      "spread": 1.1791,
+      "spread_rel": 0.44630195059173833
+    },
+    "FillHoles.mesh_quality.boundary_edges": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "FillHoles.mesh_quality.boundary_loops": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "FillHoles.mesh_quality.components": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "FillHoles.mesh_quality.degenerate_faces": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "FillHoles.mesh_quality.edge_aspect_p95": {
+      "mean": 2.0766666666666667,
+      "min": 2.07,
+      "max": 2.09,
+      "spread": 0.020000000000000018,
+      "spread_rel": 0.009630818619582673
+    },
+    "FillHoles.mesh_quality.lap_residual_per_edge": {
+      "mean": 0.13219999999999998,
+      "min": 0.13,
+      "max": 0.13603,
+      "spread": 0.006030000000000008,
+      "spread_rel": 0.045612708018154376
+    },
+    "FillHoles.mesh_quality.min_angle_deg_p05": {
+      "mean": 27.404,
+      "min": 27.259,
+      "max": 27.525,
+      "spread": 0.26599999999999824,
+      "spread_rel": 0.009706612173405278
+    },
+    "FillHoles.mesh_quality.min_angle_deg_p50": {
+      "mean": 43.00266666666667,
+      "min": 42.945,
+      "max": 43.042,
+      "spread": 0.09700000000000131,
+      "spread_rel": 0.0022556740667245743
+    },
+    "FillHoles.mesh_quality.nonmanifold_edges": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "FillHoles.mesh_quality.tris": {
+      "mean": 650944.0,
+      "min": 609622.0,
+      "max": 696618.0,
+      "spread": 86996.0,
+      "spread_rel": 0.1336459050240881
+    },
+    "FillHoles.mesh_quality.verts": {
+      "mean": 325252.6666666667,
+      "min": 304637.0,
+      "max": 348037.0,
+      "spread": 43400.0,
+      "spread_rel": 0.133434724593598
+    },
+    "FillHoles.mesh_quality.watertight": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "FillHoles.mesh_quality.wave_amp_permille_diag": {
+      "mean": 1.7739666666666667,
+      "min": 1.7167,
+      "max": 1.8244,
+      "spread": 0.10770000000000013,
+      "spread_rel": 0.060711400063887026
+    },
+    "FillHoles.mesh_quality.winding_consistent": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "FillHoles.taubin_iters": {
+      "mean": 8.0,
+      "min": 8.0,
+      "max": 8.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "FillHoles.watertight": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "FuseDepthMaps.points": {
+      "mean": 551993.3333333334,
+      "min": 543328.0,
+      "max": 566749.0,
+      "spread": 23421.0,
+      "spread_rel": 0.042429860264012846
+    },
+    "GenerateExports.printability.components": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.degenerate_faces_removed": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.mesh_quality.base_planarity_permille_diag": {
+      "mean": 2.3380666666666667,
+      "min": 1.8298,
+      "max": 2.6375,
+      "spread": 0.8077000000000001,
+      "spread_rel": 0.3454563599555188
+    },
+    "GenerateExports.printability.mesh_quality.boundary_edges": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.mesh_quality.boundary_loops": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.mesh_quality.components": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.mesh_quality.degenerate_faces": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.mesh_quality.edge_aspect_p95": {
+      "mean": 2.28,
+      "min": 2.23,
+      "max": 2.31,
+      "spread": 0.08000000000000007,
+      "spread_rel": 0.03508771929824565
+    },
+    "GenerateExports.printability.mesh_quality.lap_residual_per_edge": {
+      "mean": 0.18500999999999998,
+      "min": 0.17402,
+      "max": 0.1934,
+      "spread": 0.01937999999999998,
+      "spread_rel": 0.10475109453543043
+    },
+    "GenerateExports.printability.mesh_quality.min_angle_deg_p05": {
+      "mean": 23.63433333333333,
+      "min": 23.131,
+      "max": 24.443,
+      "spread": 1.3120000000000012,
+      "spread_rel": 0.05551246068572562
+    },
+    "GenerateExports.printability.mesh_quality.min_angle_deg_p50": {
+      "mean": 41.85633333333333,
+      "min": 41.705,
+      "max": 42.13,
+      "spread": 0.42500000000000426,
+      "spread_rel": 0.010153779993469827
+    },
+    "GenerateExports.printability.mesh_quality.nonmanifold_edges": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.mesh_quality.self_intersecting_pairs": {
+      "mean": 623.0,
+      "min": 266.0,
+      "max": 915.0,
+      "spread": 649.0,
+      "spread_rel": 1.0417335473515248
+    },
+    "GenerateExports.printability.mesh_quality.tris": {
+      "mean": 519353.3333333333,
+      "min": 505262.0,
+      "max": 540688.0,
+      "spread": 35426.0,
+      "spread_rel": 0.06821175051024993
+    },
+    "GenerateExports.printability.mesh_quality.verts": {
+      "mean": 259457.33333333334,
+      "min": 252419.0,
+      "max": 270072.0,
+      "spread": 17653.0,
+      "spread_rel": 0.06803816170160283
+    },
+    "GenerateExports.printability.mesh_quality.watertight": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "GenerateExports.printability.mesh_quality.wave_amp_permille_diag": {
+      "mean": 2.0002666666666666,
+      "min": 1.8697,
+      "max": 2.1048,
+      "spread": 0.2351000000000001,
+      "spread_rel": 0.11753432875616589
+    },
+    "GenerateExports.printability.mesh_quality.winding_consistent": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "GenerateExports.printability.scale_to_mm": {
+      "mean": 60.17979836417495,
+      "min": 58.6599632377975,
+      "max": 61.57401035206185,
+      "spread": 2.914047114264349,
+      "spread_rel": 0.048422347589637024
+    },
+    "GenerateExports.printability.target_size_mm": {
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateExports.printability.volume_mm3": {
+      "mean": 54410.56666666667,
+      "min": 50930.8,
+      "max": 58027.6,
+      "spread": 7096.799999999996,
+      "spread_rel": 0.1304305474978205
+    },
+    "GenerateExports.printability.watertight": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "GenerateExports.printability.winding_consistent": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "GenerateMasks.median_area": {
+      "mean": 0.07787123375224035,
+      "min": 0.07754400433104838,
+      "max": 0.07845545581229543,
+      "spread": 0.0009114514812470498,
+      "spread_rel": 0.011704597928253927
+    },
+    "GenerateMasks.n_masks": {
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateMasks.usable": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "GenerateMesh.mask_carve_active": {
+      "values": [
+        false,
+        false,
+        false
+      ],
+      "stable": true
+    },
+    "GenerateMesh.mask_carve_dilation_divisor": {
+      "mean": 50.0,
+      "min": 50.0,
+      "max": 50.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateMesh.mask_carve_inside_frac": {
+      "mean": 0.5,
+      "min": 0.5,
+      "max": 0.5,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateMesh.mask_carve_kept_frac": {
+      "mean": 0.27132032355433405,
+      "min": 0.26768308655567014,
+      "max": 0.27808077297004496,
+      "spread": 0.01039768641437483,
+      "spread_rel": 0.0383225490747014
+    },
+    "GenerateMesh.mask_carve_seen_min": {
+      "mean": 3.0,
+      "min": 3.0,
+      "max": 3.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateMesh.object_point_fraction": {
+      "mean": 0.27132032355433405,
+      "min": 0.26768308655567014,
+      "max": 0.27808077297004496,
+      "spread": 0.01039768641437483,
+      "spread_rel": 0.0383225490747014
+    },
+    "GenerateMesh.point_spacing_frac": {
+      "mean": 0.0014537768589375068,
+      "min": 0.0014086116728719404,
+      "max": 0.0015344158956671857,
+      "spread": 0.00012580422279524534,
+      "spread_rel": 0.08653612968305836
+    },
+    "GenerateMesh.poisson_depth": {
+      "mean": 9.0,
+      "min": 9.0,
+      "max": 9.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateMesh.tris": {
+      "mean": 695877.0,
+      "min": 664908.0,
+      "max": 745761.0,
+      "spread": 80853.0,
+      "spread_rel": 0.11618863678494906
+    },
+    "GeneratePreviewGLB.glb_mb": {
+      "mean": 18.386666666666667,
+      "min": 17.93,
+      "max": 19.25,
+      "spread": 1.3200000000000003,
+      "spread_rel": 0.07179115300942714
+    },
+    "GenerateSparseCloud.points": {
+      "mean": 18342.666666666668,
+      "min": 18323.0,
+      "max": 18367.0,
+      "spread": 44.0,
+      "spread_rel": 0.002398778803518209
+    },
+    "GenerateTextures.coverage.largest_patch_face_frac": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateTextures.coverage.patch_faces_p50": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateTextures.coverage.patch_faces_p95": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "GenerateTextures.coverage.patches": {
+      "mean": 519353.3333333333,
+      "min": 505262.0,
+      "max": 540688.0,
+      "spread": 35426.0,
+      "spread_rel": 0.06821175051024993
+    },
+    "GenerateTextures.coverage.textured_face_ratio": {
+      "mean": 0.9348,
+      "min": 0.9204,
+      "max": 0.9444,
+      "spread": 0.02400000000000002,
+      "spread_rel": 0.025673940949935838
+    },
+    "GenerateTextures.coverage.uv_area_fraction": {
+      "mean": 0.16169999999999998,
+      "min": 0.1543,
+      "max": 0.1657,
+      "spread": 0.011399999999999993,
+      "spread_rel": 0.07050092764378475
+    },
+    "NormalizeImages.n_normalized": {
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "PackageResults.bundle_mb": {
+      "mean": 51.906666666666666,
+      "min": 50.83,
+      "max": 53.87,
+      "spread": 3.039999999999999,
+      "spread_rel": 0.05856665810428974
+    },
+    "RemoveArtifacts.components": {
+      "mean": 654.6666666666666,
+      "min": 479.0,
+      "max": 945.0,
+      "spread": 466.0,
+      "spread_rel": 0.7118126272912424
+    },
+    "RemoveArtifacts.support_plane_found": {
+      "values": [
+        true,
+        true,
+        true
+      ],
+      "stable": true
+    },
+    "RemoveArtifacts.tris": {
+      "mean": 642513.0,
+      "min": 600357.0,
+      "max": 683805.0,
+      "spread": 83448.0,
+      "spread_rel": 0.12987752776986614
+    },
+    "RunBundleAdjustment.mean_reprojection_error_px": {
+      "mean": 0.6957356666666668,
+      "min": 0.670348,
+      "max": 0.746208,
+      "spread": 0.07585999999999993,
+      "spread_rel": 0.1090356634488097
+    },
+    "RunDenseReconstruction.depth_map_rate": {
+      "mean": 2.0,
+      "min": 2.0,
+      "max": 2.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunDenseReconstruction.depth_maps": {
+      "mean": 200.0,
+      "min": 200.0,
+      "max": 200.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunDenseReconstruction.depth_maps_sampled": {
+      "mean": 24.0,
+      "min": 24.0,
+      "max": 24.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunDenseReconstruction.depth_range_ratio_p50": {
+      "mean": 2.4498477172687436,
+      "min": 2.402658518661295,
+      "max": 2.4867856477861796,
+      "spread": 0.08412712912488463,
+      "spread_rel": 0.03433973815265352
+    },
+    "RunDenseReconstruction.depth_valid_pixel_ratio_p05": {
+      "mean": 0.46761645564877835,
+      "min": 0.4622753558718861,
+      "max": 0.4770765957446808,
+      "spread": 0.014801239872794691,
+      "spread_rel": 0.031652521407227255
+    },
+    "RunDenseReconstruction.depth_valid_pixel_ratio_p50": {
+      "mean": 0.9997228409860792,
+      "min": 0.9996283422459893,
+      "max": 0.9998309608540925,
+      "spread": 0.00020261860810322219,
+      "spread_rel": 0.00020267478124573886
+    },
+    "RunDenseReconstruction.sampled_degenerate_depth_maps": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunDenseReconstruction.sampled_valid_depth_maps": {
+      "mean": 24.0,
+      "min": 24.0,
+      "max": 24.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunSfM.chosen_model_share": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunSfM.n_images": {
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunSfM.n_models": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunSfM.registered": {
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunSfM.registration_rate": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "RunSfM.sparse_points": {
+      "mean": 18342.666666666668,
+      "min": 18323.0,
+      "max": 18367.0,
+      "spread": 44.0,
+      "spread_rel": 0.002398778803518209
+    },
+    "ScoreImages.median_keypoints": {
+      "mean": 2000.0,
+      "min": 2000.0,
+      "max": 2000.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "ScoreImages.median_sharpness": {
+      "mean": 86.57684256155164,
+      "min": 86.57684256155164,
+      "max": 86.57684256155164,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "ScoreImages.median_sharpness_norm": {
+      "mean": 0.018863011394327757,
+      "min": 0.018863011394327757,
+      "max": 0.018863011394327757,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "ScoreImages.n_scored": {
+      "mean": 198.0,
+      "min": 198.0,
+      "max": 198.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "SelectBestFrames.blur_reject_pct": {
+      "mean": 0.34848484848484845,
+      "min": 0.3484848484848485,
+      "max": 0.3484848484848485,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "SelectBestFrames.kept": {
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "ValidateInput.duration_s": {
+      "mean": 33.046667,
+      "min": 33.046667,
+      "max": 33.046667,
+      "spread": 0.0,
+      "spread_rel": 0.0
+    },
+    "score": {
+      "mean": 60.666666666666664,
+      "min": 54.0,
+      "max": 65.0,
+      "spread": 11.0,
+      "spread_rel": 0.1813186813186813
+    }
+  },
+  "inter_run_chamfer": [
+    {
+      "pair": [
+        0,
+        1
+      ],
+      "mean_permille": 5.7535,
+      "p95_permille": 12.7342
+    },
+    {
+      "pair": [
+        0,
+        2
+      ],
+      "mean_permille": 12.367,
+      "p95_permille": 40.6946
+    },
+    {
+      "pair": [
+        1,
+        2
+      ],
+      "mean_permille": 12.1642,
+      "p95_permille": 37.0446
+    }
+  ],
+  "generated": "2026-07-07 17:29:48"
+}

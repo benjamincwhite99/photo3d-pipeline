@@ -14,6 +14,7 @@ rembg==2.0.69
 onnxruntime==1.27.0
 pycolmap==4.1.0
 pymeshfix==0.18.1
+manifold3d==3.5.2
 matplotlib==3.9.4
 
 # SAM2 mask refinement (optional: reconstruction_pipeline.py falls back to
