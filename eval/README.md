@@ -14,6 +14,24 @@ cd "/mnt/c/Users/Ben/Desktop/3d Model Pipeline Worker"
 
 ## Workflow
 
+**Unattended Phase 2 batch while away:**
+
+```bash
+$PY eval/phase2_batch.py
+```
+
+Default behavior:
+
+- product tiers only (`phoenix-print`, `sneaker-print`)
+- pins any missing baseline first
+- runs `fusion_strict`, `patchmatch_strict`, then `base_cap_auto`
+- skips to the next job if one fails or times out
+- writes easy inspection folders under `eval/results/phase2-*`, including key
+  metric deltas, chamfer, quality JSON, logs, and turntable images when present
+
+Use `--include-slow` only if you intentionally want to spend time on
+`patchmatch_detail`.
+
 **1. Characterize variance first (once per product reference/tier, ~20-45 min/run):**
 
 ```bash

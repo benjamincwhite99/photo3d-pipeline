@@ -176,6 +176,11 @@ mode only. Product/site acceptance uses `print` or `full`.
    `eval_compare.py --chamfer`. Only test PatchMatch-heavy profiles on
    print/full if their wall time is intentionally accepted; `patchmatch_detail`
    is too expensive as the next default candidate.
+   For an unattended away run, use `eval/phase2_batch.py`: it pins missing
+   product-tier baselines first, runs `fusion_strict`, `patchmatch_strict`, and
+   `base_cap_auto`, records failures/timeouts without stopping the batch, and
+   writes per-run comparison folders under `eval/results/phase2-*` with key
+   metric deltas, chamfer JSON, logs, quality reports, and turntable images.
 3. Only after 2.1 settles, run `--sam2-carve-profile sam2_tight` /
    `sam2_aggressive`; then test `--base-cap auto`; defer true coverage-aware
    selection implementation until these geometry experiments are attributed.
