@@ -159,18 +159,16 @@ local WSL runs: r0 1531s, r1 1600s, r2 1522s; inter-run chamfer p95 is 12.734,
 now pins `eval/baselines/phoenix-preview.json` from that envelope so the
 completed preview runs are not repeated. `phoenix-print` completed locally in
 2480s and pinned `eval/baselines/phoenix-print.json`; `sneaker-preview` is the
-remaining missing reference before dense-profile sweeps.
+third pinned baseline, completed locally in 1639s and pinned
+`eval/baselines/sneaker-preview.json`.
 
 **Next operator sequence:**
 1. Commit the worker dependency pin, phoenix variance envelope, and this plan
    update; leave `IMG_1901.MOV` and `IMG_1929.MOV` untracked.
-2. Pin/run only the missing regression references before accepting any profile:
-   run `sneaker-preview` locally in WSL, but do not repeat `phoenix-preview` or
-   `phoenix-print` unless intentionally checking regression drift.
-3. Run profile sweeps one variable family at a time:
+2. Run profile sweeps one variable family at a time:
    `--dense-profile patchmatch_detail`, `patchmatch_strict`, then
    `fusion_strict`; compare with `eval_compare.py --chamfer`.
-4. Only after 2.1 settles, run `--sam2-carve-profile sam2_tight` /
+3. Only after 2.1 settles, run `--sam2-carve-profile sam2_tight` /
    `sam2_aggressive`; then test `--base-cap auto`; defer true coverage-aware
    selection implementation until these geometry experiments are attributed.
 
