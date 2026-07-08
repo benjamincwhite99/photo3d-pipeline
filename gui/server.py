@@ -299,7 +299,7 @@ def list_jobs():
 def create_job():
     data = request.get_json(force=True)
     upload_id = data.get("upload_id", "")
-    tier = data.get("tier", "preview")
+    tier = data.get("tier", "print")
     surface = data.get("surface", "auto")
     profiles = {
         "dense_profile": data.get("dense_profile", "default"),

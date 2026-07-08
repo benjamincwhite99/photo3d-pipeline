@@ -14,13 +14,13 @@ cd "/mnt/c/Users/Ben/Desktop/3d Model Pipeline Worker"
 
 ## Workflow
 
-**1. Characterize variance first (once per reference × tier, ~20 min/run):**
+**1. Characterize variance first (once per product reference/tier, ~20-45 min/run):**
 
 ```bash
-$PY eval/eval_run.py --input IMG_1901.MOV --name phoenix-preview --tier preview -n 3
+$PY eval/eval_run.py --input IMG_1901.MOV --name phoenix-print --tier print -n 3
 ```
 
-Writes `eval/variance-phoenix-preview.json`: per-metric run-to-run spread +
+Writes `eval/variance-phoenix-print.json`: per-metric run-to-run spread +
 pairwise inter-run chamfer between export meshes. Keep all N runs in one
 invocation — WSL idle-suspends between separate `wsl.exe` calls
 (WORKER-PORT-LOG.md gotcha).
@@ -43,9 +43,9 @@ Tolerance per metric = 1.5× the observed spread from the variance envelope
 **4. A/B a specific experiment:**
 
 ```bash
-$PY eval/eval_compare.py ~/photo3d-pipeline/jobs/eval/phoenix-preview-r0 \
+$PY eval/eval_compare.py ~/photo3d-pipeline/jobs/eval/phoenix-print-r0 \
     ~/photo3d-pipeline/jobs/eval/patchmatch-sweep-cfg3 \
-    --envelope eval/variance-phoenix-preview.json --chamfer
+    --envelope eval/variance-phoenix-print.json --chamfer
 ```
 
 Deltas are flagged `SIGNIFICANT` only beyond 1.5× spread — a delta inside the
@@ -54,13 +54,16 @@ envelope is noise, not a win.
 Phase 2 experiment runs are launched by passing one profile at a time, for example:
 
 ```bash
-$PY eval/eval_run.py --input IMG_1901.MOV --name phoenix-preview-pm-detail \
-    --tier preview -n 1 --dense-profile patchmatch_detail
+$PY eval/eval_run.py --input IMG_1901.MOV --name phoenix-print-fusion-strict \
+    --tier print -n 1 --dense-profile fusion_strict
 ```
 
 Available profile flags mirror `reconstruction_pipeline.py`: `--dense-profile`,
 `--sam2-carve-profile`, `--base-cap`, and `--coverage-selection`. Defaults preserve
 the current production path.
+
+`preview` is only a fast smoke tier. Do not accept or reject product-quality
+geometry changes from preview output; use `print` or `full` for Phase 2 gates.
 
 Before testing `--base-cap auto`, verify the worker environment can import
 `manifold3d`; otherwise the run will warn and fall back to the current repair path.
@@ -76,7 +79,7 @@ run green.
 
 ## Notes
 
-- `references.json` maps reference inputs → tiers. Confirm the assumed
+- `references.json` maps reference inputs to product-quality tiers. Confirm the assumed
   IMG_1901=phoenix / IMG_1929=sneaker mapping before first pin, and add a third
   object (different material/scale) before locking PatchMatch profiles.
 - Chamfer aligns meshes first (canonical scale/center + PCA-seeded ICP) because

@@ -1,8 +1,8 @@
 {
-  "_comment": "Reference captures for the regression gate. Inputs are repo-relative. CONFIRM the MOV->object mapping before first pin: test_gates.py's reference jobs are outputs/phoenix01 and outputs/img1929; IMG_1901.MOV is assumed phoenix, IMG_1929.MOV the sneaker. Add a third reference with a different material/scale before locking PatchMatch profiles (roadmap 2.1 risk note).",
+  "_comment": "Reference captures for the regression gate. Inputs are repo-relative. CONFIRM the MOV->object mapping before first pin: test_gates.py's reference jobs are outputs/phoenix01 and outputs/img1929; IMG_1901.MOV is assumed phoenix, IMG_1929.MOV the sneaker. Preview is a smoke tier only; product-quality acceptance uses print/full tiers. Add a third reference with a different material/scale before locking PatchMatch profiles (roadmap 2.1 risk note).",
   "references": [
     { "name": "phoenix-preview", "input": "IMG_1901.MOV", "tier": "preview" },
     { "name": "phoenix-print", "input": "IMG_1901.MOV", "tier": "print" },
-    { "name": "sneaker-preview", "input": "IMG_1929.MOV", "tier": "preview" }
+    { "name": "sneaker-print", "input": "IMG_1929.MOV", "tier": "print" }
   ]
 }

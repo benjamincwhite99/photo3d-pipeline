@@ -8,7 +8,7 @@ run proves nothing without this.
 Run inside WSL (needs colmap/ffmpeg/GPU + the pipeline venv), all runs in one
 invocation so the VM can't idle-suspend between them:
   ~/photo3d-pipeline/.venv/bin/python eval/eval_run.py \
-      --input IMG_1901.MOV --name phoenix-preview --tier preview -n 3
+      --input IMG_1901.MOV --name phoenix-print --tier print -n 3
 
 Writes eval/variance-{name}.json and leaves the job dirs in place for eval_compare.
 """

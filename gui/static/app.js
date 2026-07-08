@@ -52,10 +52,11 @@
     tiersConfig = cfg.tiers;
     tierSelect.innerHTML = "";
     for (const [key, t] of Object.entries(cfg.tiers)) {
+      if (key === "preview") continue;
       const opt = document.createElement("option");
       opt.value = key;
       opt.textContent = friendlyTier(key, t);
-      if (key === "preview") opt.selected = true;
+      if (key === "print") opt.selected = true;
       tierSelect.appendChild(opt);
     }
     surfaceSelect.innerHTML = "";
@@ -68,7 +69,7 @@
       surfaceSelect.appendChild(opt);
     }
     updateSurfaceHelp();
-    tierHelp.textContent = "Full = higher resolution, deeper mesh, more frames — takes longer.";
+    tierHelp.textContent = "Print is the default export-quality mode; Full uses more frames and takes longer.";
   }
 
   function updateSurfaceHelp() {
