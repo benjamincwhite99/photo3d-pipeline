@@ -227,6 +227,11 @@ def collect_artifacts(job_dir, dest_dir):
     copy_if_exists(job_dir / "preview" / "turntable.png", dest_dir / "turntable.png")
 
 
+def save_progress(results_dir, records, summary):
+    (results_dir / "results.json").write_text(json.dumps(records, indent=2))
+    (results_dir / "summary.md").write_text("\n".join(summary) + "\n")
+
+
 def write_chamfer(baseline_job, experiment_job, dest_dir):
     import trimesh
 
@@ -290,12 +295,16 @@ def main():
         "## Baselines",
     ]
     records = {"run_id": run_id, "results_dir": str(results_dir), "jobs_root": str(jobs_root), "runs": []}
+    save_progress(results_dir, records, summary)
 
     baseline_jobs = {}
     for ref in refs:
+        summary.append(f"- baseline `{ref['name']}`: CHECK/RUNNING")
+        save_progress(results_dir, records, summary)
         job_dir, ok = ensure_baseline(ref, Path(args.python), timeout_s, summary)
         if ok:
             baseline_jobs[ref["name"]] = job_dir
+        save_progress(results_dir, records, summary)
 
     summary += ["", "## Experiments"]
     for ref in refs:
@@ -316,21 +325,27 @@ def main():
             label = f"{ref['name']}-{exp['name']}"
             job_dir = jobs_root / slug(label)
             result_dir = results_dir / slug(label)
-            t0 = time.time()
-            rc = run_pipeline_with_timeout(src, job_dir, ref, profiles, Path(args.python), timeout_s)
-            elapsed = int(time.time() - t0)
             result = {
                 "reference": ref["name"],
                 "experiment": exp["name"],
                 "profiles": profiles,
                 "job_dir": str(job_dir),
                 "result_dir": str(result_dir),
-                "returncode": rc,
-                "elapsed_s": elapsed,
+                "status": "running",
             }
+            records["runs"].append(result)
+            summary.append(f"- `{label}`: RUNNING -> `{job_dir}`")
+            save_progress(results_dir, records, summary)
+
+            t0 = time.time()
+            rc = run_pipeline_with_timeout(src, job_dir, ref, profiles, Path(args.python), timeout_s)
+            elapsed = int(time.time() - t0)
+            result["returncode"] = rc
+            result["elapsed_s"] = elapsed
             result_dir.mkdir(parents=True, exist_ok=True)
             collect_artifacts(job_dir, result_dir)
             if rc == 0:
+                result["status"] = "passed"
                 try:
                     rows = metric_rows(ref, baseline_jobs[ref["name"]], job_dir)
                     write_compare(result_dir / "compare_key_metrics.txt", rows)
@@ -347,13 +362,11 @@ def main():
                     result["analysis_error"] = str(exc)
                     summary.append(f"- `{label}`: PASS in {elapsed}s, compare failed: {exc}")
             else:
+                result["status"] = "failed"
                 summary.append(f"- `{label}`: FAIL rc={rc} after {elapsed}s -> `{result_dir}`")
-            records["runs"].append(result)
-            (results_dir / "results.json").write_text(json.dumps(records, indent=2))
-            (results_dir / "summary.md").write_text("\n".join(summary) + "\n")
+            save_progress(results_dir, records, summary)
 
-    (results_dir / "results.json").write_text(json.dumps(records, indent=2))
-    (results_dir / "summary.md").write_text("\n".join(summary) + "\n")
+    save_progress(results_dir, records, summary)
     print(f"results: {results_dir}")
     print(f"summary: {results_dir / 'summary.md'}")
 
