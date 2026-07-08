@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--name", required=True, help="envelope name, e.g. phoenix-preview")
     ap.add_argument("--tier", default="preview")
     ap.add_argument("--surface", default="auto")
-    ap.add_argument("--dense-profile", default="default")
+    ap.add_argument("--dense-profile", default="fusion_strict")
     ap.add_argument("--sam2-carve-profile", default="off")
     ap.add_argument("--base-cap", default="off")
     ap.add_argument("--coverage-selection", default="off")

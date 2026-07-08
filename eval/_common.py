@@ -83,7 +83,7 @@ def chamfer_permille(mesh_a, mesh_b, n=60_000, seed=0):
 
 
 def run_pipeline(input_path: Path, job_dir: Path, tier: str, surface: str,
-                 python_bin: Path, log_path: Path, dense_profile="default",
+                 python_bin: Path, log_path: Path, dense_profile="fusion_strict",
                  sam2_carve_profile="off", base_cap="off",
                  coverage_selection="off") -> int:
     """Invoke the pipeline exactly the way gui/server.py does: fresh

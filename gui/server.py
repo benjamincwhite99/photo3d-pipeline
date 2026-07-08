@@ -171,7 +171,8 @@ def run_job_process(job: Job):
            "--input", str(job.input_path),
            "--job-dir", f"jobs/{job.id}",
            "--tier", job.tier, "--surface", job.surface,
-           "--dense-profile", job.profiles.get("dense_profile", "default"),
+           "--dense-profile", job.profiles.get(
+               "dense_profile", pipeline.DEFAULT_DENSE_PROFILE),
            "--sam2-carve-profile", job.profiles.get("sam2_carve_profile", "off"),
            "--base-cap", job.profiles.get("base_cap", "off"),
            "--coverage-selection", job.profiles.get("coverage_selection", "off")]
@@ -301,15 +302,15 @@ def create_job():
     upload_id = data.get("upload_id", "")
     tier = data.get("tier", "print")
     surface = data.get("surface", "auto")
+    p = live_pipeline()
     profiles = {
-        "dense_profile": data.get("dense_profile", "default"),
+        "dense_profile": data.get("dense_profile", p.DEFAULT_DENSE_PROFILE),
         "sam2_carve_profile": data.get("sam2_carve_profile", "off"),
         "base_cap": data.get("base_cap", "off"),
         "coverage_selection": data.get("coverage_selection", "off"),
     }
     name = (data.get("name") or "").strip()
 
-    p = live_pipeline()
     if tier not in p.TIERS:
         return jsonify(error=f"Unknown tier '{tier}'."), 400
     if surface not in ("auto", "smooth", "detailed"):

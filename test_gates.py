@@ -171,6 +171,12 @@ def test_score_v2_sees_mesh_and_texture_quality():
 
 
 def test_phase2_profiles_are_default_safe_and_recorded():
+    default_job = Path(tempfile.mkdtemp(prefix="profile_default_"))
+    try:
+        assert Ctx(default_job, {"tier": "preview"}).params["dense_profile"] == \
+            "fusion_strict"
+    finally:
+        shutil.rmtree(default_job, ignore_errors=True)
     assert _profile_flags(DENSE_PROFILES["default"], "patch_match") == ""
     assert _profile_flags(DENSE_PROFILES["default"], "fusion") == ""
     assert "--PatchMatchStereo.window_radius" in \
@@ -218,6 +224,46 @@ def test_drop_small_patches():
     big = m.copy()
     big = _drop_small_patches(big, drop, max_frac=0.10)
     assert len(big.faces) == n, "large connected patch must survive the guard"
+
+
+def test_post_mesh_background_region_selection():
+    import trimesh
+    from experiments.post_mesh_isolation import select_background_region
+
+    # A long connected grid stands in for object + attached background sheet.
+    # The right third has coherent background votes; the left third is protected
+    # subject core. Selection must remove one region without nibbling the core.
+    vertices = np.array([
+        [x, y, 0.0] for y in range(3) for x in range(7)
+    ], dtype=float)
+    faces = []
+    for y in range(2):
+        for x in range(6):
+            a = y * 7 + x
+            b = a + 1
+            c = a + 7
+            d = c + 1
+            faces.extend([[a, b, d], [a, d, c]])
+    mesh = trimesh.Trimesh(vertices, np.asarray(faces), process=False)
+    center_x = mesh.triangles_center[:, 0]
+    seen = np.full(len(mesh.faces), 4, dtype=np.uint16)
+    foreground = np.where(center_x < 2.5, 4, 0).astype(np.uint16)
+    background = np.where(center_x > 4.0, 4, 0).astype(np.uint16)
+
+    selected, _, stats = select_background_region(
+        mesh, seen, foreground, background, max_removed_area=0.50)
+    assert stats["accepted"], stats
+    assert selected[center_x > 4.0].all(), "coherent background must be removed"
+    assert not selected[center_x < 2.5].any(), "subject core must be protected"
+    assert stats["subject_core_retention"] == 1.0, stats
+
+    # A single noisy background vote cannot seed a deletion.
+    background[:] = 0
+    background[-1] = 1
+    selected, _, stats = select_background_region(
+        mesh, seen, foreground, background, max_removed_area=0.50)
+    assert not selected.any(), stats
+    assert not stats["accepted"], stats
 
 
 def _to_o3d(tm):
@@ -482,7 +528,8 @@ if __name__ == "__main__":
                test_cap_thinning, test_clip_hi_rejected, test_reference_scores,
                test_score_v2_sees_mesh_and_texture_quality,
                test_phase2_profiles_are_default_safe_and_recorded,
-               test_drop_small_patches, test_adaptive_export_target,
+               test_drop_small_patches, test_post_mesh_background_region_selection,
+               test_adaptive_export_target,
                test_detail_transfer, test_coherence_gate, test_poisson_depth_chooser,
                test_depth_map_validation, test_stl_normalization, test_stl_repair_ladder,
                test_mesh_quality_metrics, test_base_planarity, test_texture_coverage):

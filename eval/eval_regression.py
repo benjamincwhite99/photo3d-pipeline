@@ -75,7 +75,7 @@ def main():
     ap.add_argument("--reason", help="required with --rebaseline")
     ap.add_argument("--jobs-root", default=str(Path.home() / "photo3d-pipeline" / "jobs" / "eval"))
     ap.add_argument("--python", default=str(default_python()))
-    ap.add_argument("--dense-profile", default="default")
+    ap.add_argument("--dense-profile", default="fusion_strict")
     ap.add_argument("--sam2-carve-profile", default="off")
     ap.add_argument("--base-cap", default="off")
     ap.add_argument("--coverage-selection", default="off")

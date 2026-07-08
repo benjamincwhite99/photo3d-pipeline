@@ -149,7 +149,7 @@ def _pack_folder(folder: Path) -> bytes:
 
 @app.local_entrypoint()
 def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "auto",
-         target_size_mm: float = 100.0, dense_profile: str = "default",
+         target_size_mm: float = 100.0, dense_profile: str = "fusion_strict",
          sam2_carve_profile: str = "off", base_cap: str = "off",
          coverage_selection: str = "off"):
     src = Path(input).expanduser()

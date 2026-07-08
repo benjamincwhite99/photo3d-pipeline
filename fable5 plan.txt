@@ -250,3 +250,114 @@ Order: (1) concurrent-GPU measurement (dense uses ~2 GB of 16 GB VRAM — bigges
   committed, then exercised through the worker-side eval harness before any
   profile becomes default.
 - Previous decisions honored throughout: no monocular-depth revival, carving stays conservative until measured, AGPL surface stays subprocess-only, pymeshfix stays pinned, manifest/stage boundaries untouched.
+
+## 2026-07-08 Phase 2 result and post-mesh isolation pivot
+
+The product-tier eye test found only modest visible differences between the
+default, `fusion_strict`, `patchmatch_strict`, and `base_cap_auto` Phoenix
+outputs, so dense tuning is not the main product bottleneck. The owner preferred
+`fusion_strict`; it also improved score and texture coverage on both references
+without meaningful extra wall time, so it is now the production default.
+Deprioritize `patchmatch_strict` and keep `base_cap_auto` off.
+
+The repeated visible defect is retained background/support geometry physically
+connected to the subject. Current point-cloud carving projects every point into
+every camera without an occlusion test, so hidden background can receive false
+foreground votes. The masks themselves generally exclude the desk correctly.
+The existing face-level ray-visible carve has the right evidence source, but
+its old direct face deletion produced scattered holes that global MeshFix
+rebuilt into distorted geometry.
+
+### Next experiment: topology-aware post-mesh isolation
+
+1. Add an offline experiment that starts from each saved `mesh/export.ply`;
+   do not rerun SfM or dense reconstruction while tuning isolation.
+2. Compute per-face foreground/background confidence only from cameras where
+   the face is the first visible surface. Use eroded masks for strong foreground
+   seeds, dilated masks for strong background seeds, and leave the uncertain
+   silhouette band unclassified.
+3. Convert face evidence into coherent regions with adjacency-aware hysteresis
+   or a graph cut. Penalize cuts across smooth, strongly supported object
+   surface; prefer cuts through weakly supported, narrow, or concave bridges.
+   Never delete isolated low-confidence micro-patches independently.
+4. Keep the high-confidence subject core and remove only background regions
+   connected to strong background seeds. Retain hard guards on removed area,
+   subject-core retention, component size, and mask reprojection agreement.
+5. Separate visual and print repair behavior. The textured GLB should preserve
+   a clean cut rather than undergo destructive global MeshFix reconstruction;
+   the STL branch may apply local boundary capping/repair to remain watertight.
+6. Emit before/after PLY or GLB plus turntables into one comparison folder for
+   Phoenix and Sneaker. Eye-test removal is the primary acceptance gate;
+   watertightness, self-intersections, texture coverage, and retained volume are
+   regression guards.
+
+Suggested safe interface:
+
+- `post_mesh_isolation="off|visibility_graph"`; default `off`.
+- Record visible-view counts, foreground/background confidence histograms,
+  removed face/area fraction, retained subject-core fraction, and repair mode.
+- Rollback is a single profile change to `off`.
+
+Acceptance: obvious desk/support sheets are removed on both references without
+visible loss of the bird, sneaker, thin parts, or texture coherence. Reject the
+approach if it merely trades background sheets for holes, melted surfaces, or
+repaired blobs.
+
+### Completed results and decisions (2026-07-08)
+
+All six product-tier Phase 2 runs completed. Results are under
+`eval/results/phase2-20260708-111548`.
+
+- **Make `fusion_strict` the production default.** It raised score by 6 points
+  on Phoenix and 7 on Sneaker and improved textured-face ratio by 3.22 and 2.67
+  percentage points with effectively neutral wall time. The owner preferred its
+  eye-test output. It reduced Phoenix fused points by 28%, worsened mesh-cloud
+  fidelity on both references, and increased Phoenix self-intersections, so
+  retain the named `default` profile as an immediate rollback to the old
+  behavior and continue monitoring these metrics.
+- **Reject `patchmatch_strict`.** Phoenix score fell, low-percentile valid depth
+  fell by about 5 points on both references, self-intersections increased, and
+  the eye test was unchanged.
+- **Reject `base_cap=auto` as a quality feature.** It stayed mechanically safe,
+  but Phoenix base planarity became slightly worse and Sneaker improved only
+  slightly; neither approached the near-zero acceptance target. Keep default
+  `off`.
+- **Do not spend another product run on aggressive pre-mesh carving now.** The
+  masks are useful evidence, but direct point/face carving plus global MeshFix
+  is the wrong repair shape. Keep the current conservative behavior while the
+  post-mesh path is integrated.
+- **Coverage-aware selection remains deferred.** It does not target the visible
+  defect and would confound attribution.
+
+The offline `visibility_graph` experiment is implemented in
+`experiments/post_mesh_isolation.py`. It casts against 24 evenly spaced solved
+cameras, counts only first-visible-surface mask votes, protects an eroded-mask
+subject core, diffuses evidence across smooth face adjacency, removes only
+coherent regions attached to strong background seeds, and caches votes for
+cheap threshold sweeps. `test_gates.py` includes attached-sheet and noisy-vote
+tests.
+
+Results are under `eval/results/post-mesh-isolation-20260708`:
+
+- Phoenix default mesh: removed 24,635 faces / 7.45% surface area in five
+  coherent regions; retained 100% of strong subject-core area; retained a
+  99.80% dominant component; winding remained consistent.
+- Phoenix fusion-strict mesh: removed 25,516 faces / 8.97% surface area;
+  retained 100% of strong subject-core area. This confirms the background
+  problem and cleanup are independent of dense profile choice.
+- Sneaker default mesh: proposed only 0.19% removal, so the too-little guard
+  correctly rejected the cut and left the watertight sneaker unchanged.
+- Conservative/default/aggressive Phoenix sweeps removed 6.56% / 7.45% /
+  7.88%. Their tight convergence and identical core retention support the
+  middle profile. The photo-textured before/after GLBs preserve exact UV and
+  face correspondence; the eye test shows pale attached sheets disappearing
+  without visible loss of the bird or its real circular display base.
+
+**Decision:** accept topology-aware post-mesh isolation as the next integration
+target, still off by default. Add a `PostMeshIsolation` stage after decimation
+and before texturing. Keep `mesh/export.ply` as the untouched printable master;
+write `mesh/export_visual.ply` for the isolated visual branch. Texture and GLB
+generation use the visual branch, while STL continues from the watertight
+master. Record isolation metrics in `quality.json`. Do not run global MeshFix
+on the visual branch. Flip the feature default only after a third,
+different-material capture passes the same eye test and guards.

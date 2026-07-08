@@ -48,8 +48,7 @@ TIERS = {
 }
 
 DENSE_PROFILES = {
-    # Current production behavior: no extra COLMAP flags beyond dense_max and
-    # geometric consistency. Phase 2 profiles are opt-in until eval accepts one.
+    # Legacy production behavior retained as the one-switch rollback profile.
     "default": {"patch_match": {}, "fusion": {}},
     "patchmatch_detail": {
         "patch_match": {
@@ -77,6 +76,8 @@ DENSE_PROFILES = {
     },
 }
 
+DEFAULT_DENSE_PROFILE = "fusion_strict"
+
 SAM2_CARVE_PROFILES = {
     # "off" means no Phase 2 SAM2 experiment: preserve the legacy conservative
     # mask carve that already exists in the pipeline.
@@ -98,7 +99,7 @@ def _profile_flags(profile: dict, section: str) -> str:
 
 def _active_profiles(params: dict) -> dict:
     return {
-        "dense_profile": params.get("dense_profile", "default"),
+        "dense_profile": params.get("dense_profile", DEFAULT_DENSE_PROFILE),
         "sam2_carve_profile": params.get("sam2_carve_profile", "off"),
         "base_cap": params.get("base_cap", "off"),
         "coverage_selection": params.get("coverage_selection", "off"),
@@ -147,7 +148,7 @@ class Ctx:
     def __init__(self, job_dir: Path, params: dict):
         self.job_dir = Path(job_dir).resolve()
         self.params = {
-            "dense_profile": "default",
+            "dense_profile": DEFAULT_DENSE_PROFILE,
             "sam2_carve_profile": "off",
             "base_cap": "off",
             "coverage_selection": "off",
@@ -687,7 +688,7 @@ def run_dense_reconstruction(ctx: Ctx):
     ws = ctx.d("dense") / "workspace"
     norm = ctx.job_dir / "selected_frames" / "normalized"
     model = ctx.job_dir / "sfm" / "sparse" / "0"
-    dense_profile_name = ctx.params.get("dense_profile", "default")
+    dense_profile_name = ctx.params.get("dense_profile", DEFAULT_DENSE_PROFILE)
     dense_profile = DENSE_PROFILES[dense_profile_name]
     patch_flags = _profile_flags(dense_profile, "patch_match")
     try:
@@ -724,7 +725,7 @@ def run_dense_reconstruction(ctx: Ctx):
 def fuse_depth_maps(ctx: Ctx):
     ws = ctx.job_dir / "dense" / "workspace"
     fused = ctx.job_dir / "dense" / "fused.ply"
-    dense_profile_name = ctx.params.get("dense_profile", "default")
+    dense_profile_name = ctx.params.get("dense_profile", DEFAULT_DENSE_PROFILE)
     dense_profile = DENSE_PROFILES[dense_profile_name]
     fusion_flags = _profile_flags(dense_profile, "fusion")
     try:
@@ -2109,7 +2110,8 @@ if __name__ == "__main__":
                          "detailed/auto: current behavior")
     ap.add_argument("--target-size-mm", type=float, default=100.0,
                     help="STL print normalization: longest dimension in mm")
-    ap.add_argument("--dense-profile", default="default", choices=list(DENSE_PROFILES),
+    ap.add_argument("--dense-profile", default=DEFAULT_DENSE_PROFILE,
+                    choices=list(DENSE_PROFILES),
                     help="Phase 2 dense reconstruction experiment profile")
     ap.add_argument("--sam2-carve-profile", default="off", choices=list(SAM2_CARVE_PROFILES),
                     help="Phase 2 SAM2 carve experiment profile")

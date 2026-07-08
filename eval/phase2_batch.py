@@ -21,7 +21,7 @@ from _common import REPO, chamfer_permille, default_python, load_job_metrics, lo
 
 
 DEFAULT_EXPERIMENTS = [
-    {"name": "fusion_strict", "dense_profile": "fusion_strict"},
+    {"name": "legacy_default", "dense_profile": "default"},
     {"name": "patchmatch_strict", "dense_profile": "patchmatch_strict"},
     {"name": "base_cap_auto", "base_cap": "auto"},
 ]
@@ -70,7 +70,7 @@ def command(input_path, job_dir, ref, profiles, python_bin):
         "--job-dir", str(job_dir),
         "--tier", ref["tier"],
         "--surface", ref.get("surface", "auto"),
-        "--dense-profile", profiles.get("dense_profile", "default"),
+        "--dense-profile", profiles.get("dense_profile", "fusion_strict"),
         "--sam2-carve-profile", profiles.get("sam2_carve_profile", "off"),
         "--base-cap", profiles.get("base_cap", "off"),
         "--coverage-selection", profiles.get("coverage_selection", "off"),
@@ -317,7 +317,7 @@ def main():
             continue
         for exp in experiments:
             profiles = {
-                "dense_profile": exp.get("dense_profile", "default"),
+                "dense_profile": exp.get("dense_profile", "fusion_strict"),
                 "sam2_carve_profile": exp.get("sam2_carve_profile", "off"),
                 "base_cap": exp.get("base_cap", "off"),
                 "coverage_selection": exp.get("coverage_selection", "off"),
