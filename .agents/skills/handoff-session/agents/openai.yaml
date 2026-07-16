@@ -1,0 +1,4 @@
+interface:
+  display_name: "Handoff Session"
+  short_description: "Write exact durable project handoffs"
+  default_prompt: "Use $handoff-session to record the verified state and exact next action."

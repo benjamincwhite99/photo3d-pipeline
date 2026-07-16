@@ -1,5 +1,13 @@
 # Detail Recovery from Source Photos — Experiment Proposal
 
+> Historical July 3 experiment. This is not the current Stage 2 handoff and
+> should not drive the next implementation session. DA-V2/Depth Pro residual
+> findings remain useful background, but the active Phoenix pipeline now uses
+> DA3, a VGGT low-frequency envelope, CUMVS crop witnesses, and a master SDF.
+> Its current defect is a visibly grainy/blocky surface. Start with
+> [`NEXT-SESSION.md`](../../NEXT-SESSION.md) and
+> [`STAGE2-NEXT-STEPS.md`](../../colmap-trellis/docs/stage2/STAGE2-NEXT-STEPS.md).
+
 Prepared 2026-07-03. Status: **Stage 0–2 run 2026-07-03. DA-V2-Small's depth residual
 carries no recoverable detail (the Stage 1 verdict stands for that model), but the full
 experiment rig — per-view residuals, conservative cross-view fusion, demo STL output —
