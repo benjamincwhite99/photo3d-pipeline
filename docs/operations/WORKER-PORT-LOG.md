@@ -1,5 +1,10 @@
 # Porting to the RTX 5070 Ti Worker — 2026-07-03/04
 
+> Historical setup log. For the 2026-07-15 Stage 2 DA3/CUMVS environment,
+> Phoenix benchmarks, and current executable paths, use
+> [`STAGE2-STATUS-2026-07-15.md`](../../colmap-trellis/docs/stage2/STAGE2-STATUS-2026-07-15.md)
+> and [`STAGE2-RUNBOOK.md`](../../colmap-trellis/docs/stage2/STAGE2-RUNBOOK.md).
+
 Bootstrap of the local 5070 Ti box per `WORKER-SETUP.md`, plus two bugs found and
 fixed by actually running real captures through it. Local worker is now verified
 at both `preview` and `full` tier, both scoring 91/100 (matching the Modal

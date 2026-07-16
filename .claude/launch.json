@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "photo3d-gui",
+      "runtimeExecutable": "wsl.exe",
+      "runtimeArgs": ["-d", "Ubuntu-24.04", "--", "bash", "-lc", "~/.venvs/photo3d-gui/bin/python '/mnt/c/Users/Ben/Desktop/3d Model Pipeline Worker/gui/server.py'"],
+      "port": 5151
+    }
+  ]
+}

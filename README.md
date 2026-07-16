@@ -1,8 +1,53 @@
 # Photo/Video → 3D Reconstruction — Modal MVP
 
-A runnable Modal implementation of `photo-video-to-3d-pipeline-design.md`: upload a
+A runnable Modal implementation of the
+[`photo-video-to-3d-pipeline-design.md`](docs/architecture/photo-video-to-3d-pipeline-design.md)
+specification: upload a
 video or a set of photos of an object, get back a textured 3D mesh (GLB/OBJ/STL/PLY),
 a web preview, and a quality report.
+
+Documentation starts at [`docs/INDEX.md`](docs/INDEX.md). It is the table of
+contents for the repository and the home note for the Obsidian vault.
+
+## Development workspace
+
+This checkout is the documentation hub and production worker inside a
+multi-repository workspace. The independently versioned research workers are
+cloned beneath it so their relative documentation links work without mixing
+their Git histories:
+
+- `colmap-trellis/` - Stage 2 classical and hybrid reconstruction research;
+- `trellis2-vram-test/` - standalone TRELLIS AI worker and VRAM qualification;
+- `vggt-dsine-refiner/` - standalone normal-guided surface-refinement prototype.
+
+See [`WORKSPACE-MAP.md`](docs/architecture/WORKSPACE-MAP.md) for ownership and
+artifact boundaries. On a new Mac or Windows machine, clone this repository and
+run [`bootstrap-workspace.sh`](scripts/bootstrap-workspace.sh) or
+[`bootstrap-workspace.cmd`](scripts/bootstrap-workspace.cmd). Generated runs,
+weights, checkpoints, vendor clones, environments, and credentials remain local.
+
+## Stage 2 status
+
+Stage 2 now includes an executable classical evidence/fitting candidate and a
+fresh-video fast path that branches after sparse COLMAP cameras:
+
+```text
+COLMAP sparse -> DA3 -> VGGT envelope -> CUMVS crop witnesses
+              -> master SDF -> CasDiff uncertainty route
+              -> final SDF -> adaptive mesh -> held-out evaluation
+```
+
+The fresh Phoenix run completed the customer path in 5:16 and matched the
+classical control's mean held-out silhouette, but its surface is visibly
+grainy/blocky and shallow detail is poor. It remains record-only: the current
+score validates outline/background isolation and mesh integrity, not fine
+surface fidelity. Start with:
+
+- [`STAGE2-STATUS-2026-07-15.md`](colmap-trellis/docs/stage2/STAGE2-STATUS-2026-07-15.md)
+- [`STAGE2-RUNBOOK.md`](colmap-trellis/docs/stage2/STAGE2-RUNBOOK.md)
+- [`STAGE2-NEXT-STEPS.md`](colmap-trellis/docs/stage2/STAGE2-NEXT-STEPS.md)
+
+The regular Modal workflow documented below remains the accepted fallback.
 
 The spec targets a local RTX 5070 Ti box; this MVP swaps that single box for a Modal
 L4 GPU container (the exact GPU class the spec says the pipeline was tuned for, §14).

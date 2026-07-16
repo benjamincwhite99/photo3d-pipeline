@@ -1,14 +1,27 @@
 # job outputs + local worker runs (heavy; volume/local disk is their home)
 outputs/
 jobs/
+jobs-ai/
 # local experiments (TripoSR venv etc.) — separate track, not part of this pipeline
 work/
 # local tooling state
-.claude/
+.claude/settings.local.json
+.claude/*.local.json
+.claude/scheduled_tasks.lock
+.claude/scheduled_tasks.json
+.claude/routines/.state/
+.claude/worktrees/
+.claude/checkpoints/
+.claude/mailbox/
+.claude/agent-registry.json
+.claude/agent-memory-local/
+.claude/first-run
+.claude/assistant-daemon-state.json
 __pycache__/
 *.pyc
 .DS_Store
 .venv/
+.pytest-tmp/
 # model weights (re-downloaded by the worker/image build, not source)
 checkpoints/
 # OpenMVS auto-logs (written to whatever cwd it's invoked from, not always jobs/)
@@ -19,3 +32,14 @@ RefineMesh-*.log
 InterfaceCOLMAP-*.log
 .venv-*/
 experiments/detail-recovery/out/
+
+# Obsidian per-machine UI state (shared vault settings stay tracked)
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
+.trash/
+
+# independently versioned workspace repositories; see workspace-repos.json
+colmap-trellis/
+trellis2-vram-test/
+vggt-dsine-refiner/

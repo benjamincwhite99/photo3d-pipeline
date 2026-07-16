@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "layout": "nested-independent-repositories",
+  "repositories": [
+    {
+      "path": ".",
+      "remote": "https://github.com/benjamincwhite99/photo3d-pipeline.git",
+      "role": "production worker and documentation hub"
+    },
+    {
+      "path": "colmap-trellis",
+      "remote": "https://github.com/benjamincwhite99/colmap-trellis.git",
+      "role": "Stage 2 classical and hybrid reconstruction research"
+    },
+    {
+      "path": "trellis2-vram-test",
+      "remote": "https://github.com/benjamincwhite99/trellis2-vram-test.git",
+      "role": "standalone TRELLIS AI worker and VRAM qualification"
+    },
+    {
+      "path": "vggt-dsine-refiner",
+      "remote": "https://github.com/benjamincwhite99/vggt-dsine-refiner.git",
+      "role": "standalone VGGT plus DSINE surface-refinement prototype"
+    }
+  ]
+}

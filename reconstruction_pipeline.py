@@ -27,6 +27,7 @@ import traceback
 import zipfile
 from hashlib import sha256
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -74,6 +75,20 @@ DENSE_PROFILES = {
             "StereoFusion.max_normal_error": 5,
         },
     },
+    # Stage 2 composed experiment: preserve the accepted strict-fusion limits
+    # while also using the larger PatchMatch window/sample/iteration budget.
+    "detail_strict": {
+        "patch_match": {
+            "PatchMatchStereo.window_radius": 7,
+            "PatchMatchStereo.num_samples": 25,
+            "PatchMatchStereo.num_iterations": 7,
+        },
+        "fusion": {
+            "StereoFusion.max_reproj_error": 1.5,
+            "StereoFusion.max_depth_error": 0.005,
+            "StereoFusion.max_normal_error": 5,
+        },
+    },
 }
 
 DEFAULT_DENSE_PROFILE = "fusion_strict"
@@ -103,7 +118,17 @@ def _active_profiles(params: dict) -> dict:
         "sam2_carve_profile": params.get("sam2_carve_profile", "off"),
         "base_cap": params.get("base_cap", "off"),
         "coverage_selection": params.get("coverage_selection", "off"),
+        "stage2_lossless_frames": bool(params.get("stage2_lossless_frames", False)),
+        "stage2_run_id": params.get("stage2_run_id") or None,
+        "stage2_execute": bool(params.get("stage2_execute", False)),
+        "stage2_native_max": params.get("stage2_native_max", 2400),
     }
+
+
+def _image_files(directory: Path):
+    """All image files in deterministic order (Stage 2 geometry may use PNG)."""
+    return sorted(p for p in Path(directory).iterdir()
+                  if p.is_file() and p.suffix.lower() in PHOTO_EXTS)
 
 
 # Section 5 progress contributions (mask/splat stages not implemented in MVP).
@@ -114,6 +139,7 @@ PROGRESS = {
     "RemoveArtifacts": 3, "FillHoles": 2, "DecimateMesh": 3, "GenerateTextures": 10,
     "GenerateTextureAtlas": 4, "GeneratePreviewGLB": 3, "RenderTurntable": 1,
     "GenerateExports": 3, "PackageResults": 1, "GenerateQualityReport": 1,
+    "RunStage2Core": 1,
 }
 
 USER_LABELS = {
@@ -130,6 +156,7 @@ USER_LABELS = {
     "RenderTurntable": "Packaging files",
     "GenerateExports": "Packaging files", "PackageResults": "Packaging files",
     "GenerateQualityReport": "Packaging files",
+    "RunStage2Core": "Building the evidence-accounted candidate",
 }
 
 
@@ -162,6 +189,8 @@ class Ctx:
             raise ValueError(f"unknown base_cap: {self.params['base_cap']}")
         if self.params["coverage_selection"] not in COVERAGE_SELECTION_MODES:
             raise ValueError(f"unknown coverage_selection: {self.params['coverage_selection']}")
+        if self.params.get("stage2_execute") and not self.params.get("stage2_run_id"):
+            raise ValueError("stage2_execute requires a stage2_run_id")
         self.tier = dict(TIERS[self.params.get("tier", "preview")])
         self.input_type = None          # "video" | "photos"
         self.video_path = None
@@ -184,6 +213,103 @@ class Ctx:
             self.warnings.append(msg)
             print(f"    warning: {msg}")
 
+
+def _stage2_import_path() -> None:
+    """Expose the nested experiment package to the parent pipeline locally.
+
+    Modal copies it directly to /root/stage2, while a source checkout keeps it
+    under colmap-trellis/stage2.
+    """
+    nested = Path(__file__).resolve().parent / "colmap-trellis"
+    if nested.is_dir() and str(nested) not in sys.path:
+        sys.path.insert(0, str(nested))
+
+
+def _parse_stage2_point(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [float(part) for part in value.split(",")]
+    point = np.asarray(value, dtype=float)
+    if point.shape != (3,) or not np.isfinite(point).all():
+        raise ValueError("Stage 2 scale points must be finite x,y,z triples")
+    return point.tolist()
+
+
+def _stage2_scale_record(params: dict):
+    _stage2_import_path()
+    from stage2.contracts import ScaleMethod, ScaleRecord
+    distance = params.get("stage2_known_distance_mm")
+    point_a = _parse_stage2_point(params.get("stage2_scale_point_a"))
+    point_b = _parse_stage2_point(params.get("stage2_scale_point_b"))
+    if distance is None and point_a is None and point_b is None:
+        return ScaleRecord(ScaleMethod.NORMALIZED_UNKNOWN).validate()
+    if distance is None or point_a is None or point_b is None:
+        raise ValueError("Known scale requires distance-mm and both picked mesh points")
+    return ScaleRecord(ScaleMethod.KNOWN_DIMENSION, known_distance_mm=float(distance),
+                       point_a=point_a, point_b=point_b,
+                       uncertainty_mm=params.get("stage2_scale_uncertainty_mm")).validate()
+
+
+def _bootstrap_stage2(ctx: Ctx) -> None:
+    """Create an immutable isolated run after frame selection, before geometry.
+
+    This is deliberately a narrow hook: it reserves experiment held-outs and
+    records scale/input provenance, but does not insert experimental algorithms
+    into the production stage list.
+    """
+    run_id = ctx.params.get("stage2_run_id")
+    if not run_id:
+        return
+    _stage2_import_path()
+    from stage2.frame_selection import reserve_held_out
+    from stage2.runner import Stage2Runner
+    selected_dir = ctx.job_dir / "selected_frames" / "originals"
+    run_root = ctx.job_dir / "stage2" / "runs" / run_id
+    existing_manifest = run_root / "manifest.json"
+    archived = _image_files(run_root / "heldout_frames") if (run_root / "heldout_frames").is_dir() else []
+    if existing_manifest.is_file():
+        held_names = json.loads(existing_manifest.read_text()).get("held_out_frames", [])
+        held_out = [run_root / "heldout_frames" / name for name in held_names]
+        missing = [str(path) for path in held_out if not path.is_file()]
+        if missing:
+            raise RuntimeError(f"Stage 2 held-out archive is incomplete: {missing}")
+    elif archived:
+        held_out = archived
+    else:
+        selected = _image_files(selected_dir)
+        # A resumed Stage 2 run may reuse an already-built geometry workspace.
+        # In that case the only valid held-outs are the selected frames that
+        # were physically absent from that workspace; reselecting from the now
+        # available pose graph would create leakage against cached geometry.
+        geometry_dir = ctx.job_dir / "selected_frames" / "stage2_geometry_native"
+        geometry_names = {path.name for path in _image_files(geometry_dir)} \
+            if ctx.params.get("stage2_execute") and geometry_dir.is_dir() else set()
+        excluded_by_workspace = [path for path in selected if path.name not in geometry_names]
+        if geometry_names and 2 <= len(excluded_by_workspace) <= 4:
+            chosen = excluded_by_workspace
+        else:
+            chosen = reserve_held_out(ctx.job_dir, selected, count=4, minimum=2)
+        held_dir = run_root / "heldout_frames"
+        held_dir.mkdir(parents=True, exist_ok=True)
+        held_out = []
+        for source in chosen:
+            destination = held_dir / source.name
+            shutil.copy2(source, destination)
+            held_out.append(destination)
+    raw_inputs = sorted(path for path in (ctx.job_dir / "raw").iterdir() if path.is_file())
+    runner = Stage2Runner(
+        ctx.job_dir, run_id, profile=ctx.params.get("stage2_profile", "baseline"),
+        held_out_frames=[path.name for path in held_out], seeds=[0, 1, 2, 3],
+        scale=_stage2_scale_record(ctx.params), input_paths=raw_inputs + held_out,
+        code_paths=ctx.params.get("stage2_code_paths"),
+    )
+    runner.run()
+    ctx.metrics["Stage2Bootstrap"] = {
+        "run_id": run_id, "held_out_frames": [path.name for path in held_out],
+        "manifest": f"stage2/runs/{run_id}/manifest.json",
+        "note": "production control may use these frames; Stage 2 candidate DAGs must exclude them",
+    }
 
 def jwrite(path: Path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -325,21 +451,27 @@ def extract_video_frames(ctx: Ctx):
     duration = ctx.metrics["ValidateInput"]["duration_s"]
     # Section 6: 200-500 candidates at 3-5 fps adaptive.
     fps = float(np.clip(300.0 / duration, 1.0, 6.0))
+    lossless = bool(ctx.params.get("stage2_lossless_frames", False))
+    extension = "png" if lossless else "jpg"
+    output_options = "-compression_level 3" if lossless else "-qscale:v 2"
     try:
         sh(ctx, "ExtractVideoFrames",
-           f'ffmpeg -y -i "{ctx.video_path}" -vf fps={fps:.3f} -qscale:v 2 "{frames}/f_%06d.jpg"')
+           f'ffmpeg -y -flags2 +export_mvs -i "{ctx.video_path}" -vf fps={fps:.3f} '
+           f'-vsync 0 {output_options} "{frames}/f_%06d.{extension}"')
     except RuntimeError as e:
         raise StageError("E101", "We had trouble reading your video. Try re-recording or "
                          "exporting at standard settings.", dev=str(e)[-2000:], transient=True)
-    n = len(list(frames.glob("f_*.jpg")))
+    n = len(list(frames.glob(f"f_*.{extension}")))
     if n < 20:
         raise StageError("E102", "The video was too short or unreadable — we couldn't extract "
                          "enough frames.", dev=f"extracted={n}")
     jwrite(ctx.job_dir / "metadata" / "frames_index.json",
-           {"fps": fps, "candidates": n, "duration_s": duration})
+           {"fps": fps, "candidates": n, "duration_s": duration,
+            "format": extension, "lossless_after_decode": lossless})
     # ponytail: pass-2 local-best-frame re-decode (section 6) not implemented; add when
     # video texture sharpness measurably lags photo sets.
-    return {"outputs": ["frames/"], "candidates": n, "fps": fps}
+    return {"outputs": ["frames/"], "candidates": n, "fps": fps,
+            "format": extension, "lossless_after_decode": lossless}
 
 
 def _ingest_photos_as_frames(ctx: Ctx):
@@ -371,11 +503,11 @@ def score_images(ctx: Ctx):
     from PIL import Image
 
     frames = ctx.d("frames")
-    if ctx.input_type == "photos" and not list(frames.glob("*.jpg")):
+    if ctx.input_type == "photos" and not _image_files(frames):
         _ingest_photos_as_frames(ctx)
 
     scores = {}
-    for f in sorted(frames.glob("*.jpg")):
+    for f in _image_files(frames):
         img = _load_image_bgr(f)
         h, w = img.shape[:2]
         scale = 1280.0 / max(h, w)
@@ -473,13 +605,25 @@ def normalize_images(ctx: Ctx):
 
     originals = ctx.job_dir / "selected_frames" / "originals"
     norm = ctx.d("selected_frames", "normalized")
+    geometry_native = ctx.d("selected_frames", "stage2_geometry_native")
+    held_out = set()
+    if ctx.params.get("stage2_execute"):
+        manifest = ctx.job_dir / "stage2" / "runs" / ctx.params["stage2_run_id"] / "manifest.json"
+        held_out = set(json.loads(manifest.read_text()).get("held_out_frames", []))
     res = ctx.tier["work_res"]
-    for f in sorted(originals.glob("*.jpg")):
+    for f in _image_files(originals):
+        if f.name in held_out:
+            continue
         img = Image.open(f)
         scale = res / max(img.size)
         if scale < 1:
             img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
-        img.save(norm / f.name, quality=95)
+        if f.suffix.lower() == ".png":
+            img.save(norm / f.name, format="PNG", compress_level=3)
+        else:
+            img.save(norm / f.name, quality=95)
+        if ctx.params.get("stage2_execute"):
+            shutil.copy2(f, geometry_native / f.name)
 
     # Best-effort EXIF intrinsics prior (section 2 stage 11).
     prior = {}
@@ -492,8 +636,12 @@ def normalize_images(ctx: Ctx):
     except Exception:
         pass
     jwrite(ctx.job_dir / "metadata" / "cameras_prior.json", prior)
-    return {"outputs": ["selected_frames/normalized/", "metadata/cameras_prior.json"],
-            "n_normalized": len(list(norm.glob("*.jpg")))}
+    outputs = ["selected_frames/normalized/", "metadata/cameras_prior.json"]
+    if ctx.params.get("stage2_execute"):
+        outputs.append("selected_frames/stage2_geometry_native/")
+    return {"outputs": outputs, "n_normalized": len(_image_files(norm)),
+            "held_out_excluded": len(held_out),
+            "native_geometry_frames": len(_image_files(geometry_native)) if ctx.params.get("stage2_execute") else 0}
 
 
 # --------------------------------------------------------------------------- #
@@ -516,7 +664,7 @@ def _count_registered(model_dir: Path, ctx: Ctx) -> tuple:
 def run_sfm(ctx: Ctx):
     sfm = ctx.d("sfm")
     norm = ctx.job_dir / "selected_frames" / "normalized"
-    n_images = len(list(norm.glob("*.jpg")))
+    n_images = len(_image_files(norm))
     db = sfm / "database.db"
     single_cam = 1 if ctx.input_type == "video" else 0
 
@@ -692,9 +840,22 @@ def run_dense_reconstruction(ctx: Ctx):
     dense_profile = DENSE_PROFILES[dense_profile_name]
     patch_flags = _profile_flags(dense_profile, "patch_match")
     try:
-        sh(ctx, "RunDenseReconstruction",
-           f'colmap image_undistorter --image_path "{norm}" --input_path "{model}" '
-           f'--output_path "{ws}" --output_type COLMAP --max_image_size {ctx.tier["work_res"]}')
+        if ctx.params.get("stage2_execute"):
+            _stage2_import_path()
+            from stage2.dense_workspace import build_native_workspace
+            native = ctx.job_dir / "selected_frames" / "stage2_geometry_native"
+            limit = ctx.params.get("stage2_native_max", 2400)
+            build_native_workspace(model, native, ws, max_image_size=limit)
+            if limit == "native":
+                from PIL import Image
+                ctx.tier["dense_max"] = max(
+                    max(Image.open(path).size) for path in _image_files(ws / "images"))
+            else:
+                ctx.tier["dense_max"] = int(limit)
+        else:
+            sh(ctx, "RunDenseReconstruction",
+               f'colmap image_undistorter --image_path "{norm}" --input_path "{model}" '
+               f'--output_path "{ws}" --output_type COLMAP --max_image_size {ctx.tier["work_res"]}')
         sh_dense_progress(ctx, "RunDenseReconstruction",
            f'colmap patch_match_stereo --workspace_path "{ws}" --workspace_format COLMAP '
            f'--PatchMatchStereo.geom_consistency true '
@@ -717,6 +878,8 @@ def run_dense_reconstruction(ctx: Ctx):
                          dev=f"valid depth maps: {n_depth}")
     return {"outputs": ["dense/workspace/stereo/"], "depth_maps": n_depth,
             "dense_profile": dense_profile_name,
+            "native_workspace": bool(ctx.params.get("stage2_execute")),
+            "dense_max": ctx.tier["dense_max"],
             "patch_match_flags": dense_profile.get("patch_match", {}),
             "depth_map_rate": round(n_depth / max(registered, 1), 4),
             **depth_validation}
@@ -819,6 +982,16 @@ def generate_masks(ctx: Ctx):
     from rembg import new_session, remove
 
     ws_images = ctx.job_dir / "dense" / "workspace" / "images"
+    pixel_space = "colmap_undistorted"
+    # The fast Stage 2 profile branches before COLMAP PatchMatch creates a
+    # dense workspace.  Its sparse cameras were solved directly against the
+    # normalized frames, so masks generated in that exact pixel space remain
+    # aligned without an undistortion warp.
+    if not ws_images.is_dir() or not _image_files(ws_images):
+        if ctx.params.get("stage2_profile") != "hybrid_fast_hq":
+            raise FileNotFoundError(f"mask image workspace missing: {ws_images}")
+        ws_images = ctx.job_dir / "selected_frames" / "normalized"
+        pixel_space = "sparse_normalized"
     masks = ctx.d("masks")
     # isnet-general-use: markedly cleaner silhouettes than u2net at similar cost
     # (a tighter _mask_carve for free); SAM2 (below) refines whichever rembg
@@ -826,7 +999,7 @@ def generate_masks(ctx: Ctx):
     session = new_session("isnet-general-use")
     sam2 = _sam2_predictor()
     areas, sam2_scores = {}, []
-    for f in sorted(ws_images.glob("*.jpg")):
+    for f in _image_files(ws_images):
         rembg_mask = np.asarray(remove(Image.open(f), session=session, only_mask=True)) > 127
         final_mask = rembg_mask
         if sam2 is not None:
@@ -847,9 +1020,9 @@ def generate_masks(ctx: Ctx):
                  "may include background geometry.")
     mode = "rembg+sam2" if sam2 is not None else "rembg"
     jwrite(masks / "mask_stats.json", {"median_area": med, "usable": usable, "areas": areas,
-                                        "mode": mode})
+                                        "mode": mode, "pixel_space": pixel_space})
     result = {"outputs": ["masks/"], "n_masks": len(areas), "median_area": med,
-              "usable": usable, "mode": mode}
+              "usable": usable, "mode": mode, "pixel_space": pixel_space}
     if sam2_scores:
         result["sam2_median_score"] = float(np.median(sam2_scores))
     return result
@@ -1088,7 +1261,7 @@ def _carve_background_color(ctx: Ctx, m):
     import cv2
     ws_images = ctx.job_dir / "dense" / "workspace" / "images"
     samples = []
-    frames = sorted(ws_images.glob("*.jpg"))
+    frames = _image_files(ws_images)
     for f in frames[:: max(1, len(frames) // 15)]:
         mpath = ctx.job_dir / "masks" / (f.stem + ".png")
         if not mpath.exists():
@@ -1637,10 +1810,9 @@ def _minimal_rotation_to_z(n):
 
 def _print_transform(ctx: Ctx, m) -> dict:
     """Slicer-ready placement: support-plane normal -> +Z (when RemoveArtifacts
-    found one), longest dimension -> target_size_mm, centered in XY, base at
-    z=0. Deterministic normalization, not metric scale — SfM scale from
-    video/photos is arbitrary; true metric scale (EXIF focal / marker) is a
-    roadmap item. Mutates m; returns the transform record for the report."""
+    found one), then apply a known-distance scale or honest unit normalization,
+    center in XY, and place the base at z=0. Mutates the mesh and returns the
+    coordinate-frame and scale provenance used for the export report."""
     orientation = "as-scanned"
     plane_file = ctx.job_dir / "metadata" / "support_plane.json"
     if plane_file.exists():
@@ -1648,23 +1820,34 @@ def _print_transform(ctx: Ctx, m) -> dict:
         n /= np.linalg.norm(n)
         m.apply_transform(_minimal_rotation_to_z(n))
         orientation = "support-plane"
-    target = float(ctx.params.get("target_size_mm") or 100.0)
+    record = _stage2_scale_record(ctx.params)
+    if record.method.value == "known_dimension":
+        target = float(max(m.extents)) * float(record.scale_factor)
+        unit, frame = "mm", "OUTPUT_MM"
+    else:
+        target = 1.0
+        unit, frame = "normalized", "OUTPUT_NORMALIZED"
     scale = target / float(max(m.extents))
     m.apply_scale(scale)
     lo, hi = m.bounds
     m.apply_translation([-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]])
-    return {"orientation": orientation, "scale_to_mm": scale,
-            "target_size_mm": target,
-            "dims_mm": [round(float(x), 2) for x in m.extents]}
+    result = {"orientation": orientation, "scale_factor": scale,
+              "scale_method": record.method.value, "output_frame": frame,
+              "units": unit, "physical_scale_known": unit == "mm"}
+    result["dims_mm" if unit == "mm" else "dims_normalized"] = [
+        round(float(x), 4 if unit == "normalized" else 2) for x in m.extents]
+    return result
 
 
-def _printability(m) -> dict:
+def _printability(m, physical_scale_known: bool = True) -> dict:
     """Slicer-facing verification beyond is_watertight (which misses
     self-intersections and stray shells)."""
     rep = {"watertight": bool(m.is_watertight),
            "winding_consistent": bool(m.is_winding_consistent),
-           "components": int(m.body_count),
-           "volume_mm3": round(float(m.volume), 1)}
+           "components": int(m.body_count)}
+    rep["volume_mm3" if physical_scale_known else "volume_normalized3"] = round(float(m.volume), 6)
+    if not physical_scale_known:
+        rep["disabled_physical_checks"] = ["minimum_wall_mm", "minimum_feature_mm"]
     # ponytail: open3d is_self_intersecting is O(n^2) — only affordable below
     # ~150k tris; larger exports record "unchecked". Upgrade path: BVH pair test.
     if len(m.faces) <= 150_000:
@@ -1710,14 +1893,16 @@ def _export_stl(ctx: Ctx, exports: Path):
                        "winding_consistent": bool(m.is_winding_consistent)})
         return None, report
     report.update(_print_transform(ctx, m))
-    report.update(_printability(m))
+    report.update(_printability(m, report["physical_scale_known"]))
     # _print_transform puts the base at z=0 in every orientation branch, so the
     # base-planarity band is measured against the z=0 plane here.
     mq = _record_mesh_quality(ctx, "GenerateExports", m, plane=[0.0, 0.0, 1.0, 0.0],
                               check_self_intersections=True)
     if mq:
         report["mesh_quality"] = mq
-    m.export(exports / "model.stl")
+    filename = "model.stl" if report["physical_scale_known"] else "model_normalized.stl"
+    m.export(exports / filename)
+    report["stl_file"] = filename
     return m, report
 
 
@@ -1756,7 +1941,8 @@ def generate_exports(ctx: Ctx):
     try:  # STL: repair ladder + print normalization (section 8) — never ship broken
         m, printability = _export_stl(ctx, exports)
         if m is not None:
-            status["stl"] = "ok"
+            status["stl"] = ("ok" if printability.get("physical_scale_known") else
+                             "available: normalized scale unknown")
         else:
             status["stl"] = "unavailable: this scan isn't sealed enough for 3D printing (E602)"
     except Exception as e:
@@ -1874,6 +2060,30 @@ def _mesh_integrity_score(M):
 
 
 def _geometry_dims_v2(M):
+    stage2 = M.get("RunStage2Core", {}).get("evaluation", {})
+    held_out = stage2.get("held_out", {})
+    if held_out:
+        ious = [value.get("silhouette_iou") for value in held_out.values()
+                if value.get("silhouette_iou") is not None]
+        boundaries = [value.get("boundary_distance_px") for value in held_out.values()
+                      if value.get("boundary_distance_px") is not None]
+        silhouette = _lin(float(np.mean(ious)) if ious else None, 0.55, 0.85)
+        boundary = _inv_lin(float(np.mean(boundaries)) if boundaries else None, 2.0, 12.0)
+        integrity_data = stage2.get("print_integrity", {})
+        integrity = 1.0
+        if not integrity_data.get("watertight", False):
+            integrity = min(integrity, 0.75)
+        if not integrity_data.get("winding_consistent", False):
+            integrity = min(integrity, 0.80)
+        if integrity_data.get("components", 1) > 1:
+            integrity = min(integrity, _inv_lin(integrity_data["components"], 1, 8))
+        return {
+            "held_out_silhouette": silhouette,
+            "held_out_boundary": boundary,
+            "mesh_integrity": integrity,
+            "geometry": min(silhouette, boundary, integrity),
+            "scoring_basis": "stage2_held_out_geometry",
+        }
     v1_geom = _lin(M.get("FuseDepthMaps", {}).get("points"), 15_000, 500_000)
     spacing = M.get("GenerateMesh", {}).get("point_spacing_frac")
     point_support = min(v1_geom, _inv_lin(spacing, 0.0015, 0.007)) if spacing else v1_geom
@@ -1902,8 +2112,23 @@ def _quality_dims_v2(M, texture_mode):
     dims = _quality_dims_v1(M, texture_mode)
     geom = _geometry_dims_v2(M)
     dims["geometry"] = geom["geometry"]
-    dims["texture"] = _texture_dim_v2(M, texture_mode)
+    # hybrid_fast_hq is an STL/geometry profile.  Its untextured diagnostic
+    # GLB must not be scored as a failed photo-texture stage that never ran.
+    dims["texture"] = (1.0 if M.get("RunStage2Core", {}).get("evaluation")
+                       else _texture_dim_v2(M, texture_mode))
     return dims, {k: v for k, v in geom.items() if k != "geometry"}
+
+
+def _attach_stage2_evaluation(ctx: Ctx) -> None:
+    stage = ctx.metrics.get("RunStage2Core", {})
+    if stage.get("evaluation") or not stage.get("candidate_id"):
+        return
+    run_id, candidate_id = stage.get("run_id"), stage.get("candidate_id")
+    path = ctx.job_dir / "stage2" / "runs" / str(run_id) / "metrics" / f"{candidate_id}.json"
+    if path.is_file():
+        value = json.loads(path.read_text())
+        stage["evaluation"] = value.get("metrics", {})
+        stage["evaluation_mode"] = value.get("mode")
 
 
 def _environment():
@@ -1929,15 +2154,32 @@ def _environment():
 
 def generate_quality_report(ctx: Ctx, status: str, error: dict | None):
     M = ctx.metrics
+    _attach_stage2_evaluation(ctx)
     dims_v1 = _quality_dims_v1(M, ctx.texture_mode)
     score_v1 = _score_from_dims(dims_v1)
     dims_v2, geometry_detail = _quality_dims_v2(M, ctx.texture_mode)
     score = _score_from_dims(dims_v2)
     badge = _badge(score)
     gpu_stages = {"RunSfM", "RunDenseReconstruction", "FuseDepthMaps"}
+    wall_seconds = round(sum(ctx.timings.values()), 1)
+    gpu_seconds = sum(v for k, v in ctx.timings.items() if k in gpu_stages)
+    stage2_timings = {}
+    run_id = M.get("RunStage2Core", {}).get("run_id")
+    if run_id:
+        steps = ctx.job_dir / "stage2" / "runs" / str(run_id) / "steps"
+        for path in steps.glob("*/step.json") if steps.is_dir() else []:
+            try:
+                stage2_timings[path.parent.name] = float(
+                    json.loads(path.read_text()).get("duration_s", 0.0))
+            except (OSError, ValueError, TypeError):
+                continue
+        gpu_seconds += sum(stage2_timings.get(name, 0.0) for name in
+                           ("da3_depth", "vggt_envelope", "cumvs_patches",
+                            "casdiff_patches"))
+    evaluation_seconds = stage2_timings.get("record_only_evaluation", 0.0)
     report = {
         "job_id": ctx.job_dir.name, "status": status, "input_type": ctx.input_type,
-        "tier": ctx.params.get("tier", "preview"), "score_version": 2,
+        "tier": ctx.params.get("tier", "preview"), "score_version": 3,
         "score": score, "badge": badge, "dimensions": dims_v2,
         "score_v1": score_v1, "badge_v1": _badge(score_v1),
         "dimensions_v1": dims_v1, "dimensions_v2": dims_v2,
@@ -1945,14 +2187,16 @@ def generate_quality_report(ctx: Ctx, status: str, error: dict | None):
         "stage_status": ctx.stage_status, "timings_s": ctx.timings,
         "metrics": M, "warnings": ctx.warnings, "errors": ctx.errors, "error": error,
         "profiles": _active_profiles(ctx.params),
-        "cost": {"wall_seconds": round(sum(ctx.timings.values()), 1),
-                 "gpu_seconds": round(sum(v for k, v in ctx.timings.items()
-                                          if k in gpu_stages), 1)},
+        "cost": {"wall_seconds": wall_seconds,
+                 "customer_path_seconds": round(max(wall_seconds - evaluation_seconds, 0), 1),
+                 "record_only_evaluation_seconds": round(evaluation_seconds, 1),
+                 "gpu_seconds": round(gpu_seconds, 1),
+                 "stage2_step_seconds": stage2_timings},
         "environment": _environment(),
     }
     jwrite(ctx.job_dir / "reports" / "quality.json", report)
     jwrite(ctx.job_dir / "reports" / "quality_user.json",
-           {"status": status, "score": score, "badge": badge, "score_version": 2,
+           {"status": status, "score": score, "badge": badge, "score_version": 3,
             "warnings": ctx.warnings,
             # Surfaced since the vertex-color fallback shipped a 91->64 texture
             # regression that only a human eyeball caught (audit Phase 0.5).
@@ -1993,6 +2237,87 @@ STAGES = [
     ("PackageResults", package_results),
 ]
 
+
+def active_stage_graph(params: dict):
+    """Resolve the parent graph before execution so profile timing is honest."""
+    if params.get("stage2_execute") and params.get("stage2_profile") == "hybrid_fast_hq":
+        sparse_end = next(index for index, item in enumerate(STAGES)
+                          if item[0] == "GenerateSparseCloud") + 1
+        return [*STAGES[:sparse_end], ("GenerateMasks", generate_masks),
+                ("RunStage2Core", run_stage2_core)]
+    result = list(STAGES)
+    if params.get("stage2_execute"):
+        result.append(("RunStage2Core", run_stage2_core))
+    return result
+
+
+def run_stage2_core(ctx: Ctx):
+    """Execute the selected leakage-free Stage 2 candidate DAG."""
+    _stage2_import_path()
+    if ctx.params.get("stage2_profile") == "hybrid_fast_hq":
+        from stage2.backends.da3 import DA3Config
+        from stage2.backends.vggt_envelope import VGGTEnvelopeConfig
+        from stage2.hybrid_stack import HybridStackConfig, run_hybrid_stack
+
+        config = HybridStackConfig(
+            da3=DA3Config(
+                checkpoint=ctx.params.get("stage2_da3_checkpoint", "depth-anything/DA3-BASE"),
+                process_resolution=int(ctx.params.get("stage2_da3_resolution", 504)),
+                window_size=int(ctx.params.get("stage2_da3_window", 16)),
+                overlap=int(ctx.params.get("stage2_da3_overlap", 4)),
+            ),
+            use_vggt_envelope=bool(ctx.params.get("stage2_use_vggt_envelope", True)),
+            vggt=VGGTEnvelopeConfig(
+                checkpoint=ctx.params.get(
+                    "stage2_vggt_checkpoint", "facebook/VGGT-1B-Commercial"),
+                max_frames=int(ctx.params.get("stage2_vggt_frames", 12)),
+                confidence_threshold=float(ctx.params.get(
+                    "stage2_vggt_confidence_threshold", 5.0)),
+                min_valid_ratio=float(ctx.params.get(
+                    "stage2_vggt_min_valid_ratio", 0.015)),
+            ),
+            target_triangles=int(ctx.params.get("stage2_target_triangles", 500_000)),
+            sdf_resolution=int(ctx.params.get("stage2_sdf_resolution", 256)),
+            samples_per_observation=int(ctx.params.get("stage2_evidence_per_view", 25_000)),
+            maximum_cumvs_patches=int(ctx.params.get("stage2_cumvs_patches", 8)),
+            maximum_casdiff_patches=int(ctx.params.get("stage2_casdiff_patches", 4)),
+            maximum_patch_views=int(ctx.params.get("stage2_patch_views", 7)),
+            minimum_cumvs_crop_pixels=int(ctx.params.get(
+                "stage2_cumvs_min_crop", 768)),
+            cumvs_executable=ctx.params.get("stage2_cumvs_executable"),
+            cumvs_max_image_size=int(ctx.params.get("stage2_cumvs_max_image_size", 2400)),
+            casdiff_repository=ctx.params.get("stage2_casdiff_repository"),
+            casdiff_checkpoint=ctx.params.get("stage2_casdiff_checkpoint"),
+            casdiff_checkpoint_license=ctx.params.get("stage2_casdiff_checkpoint_license"),
+            casdiff_python=ctx.params.get("stage2_casdiff_python"),
+            gluemap_executable=ctx.params.get("stage2_gluemap_executable"),
+            gluemap_config=ctx.params.get("stage2_gluemap_config"),
+            gluemap_backbone=ctx.params.get("stage2_gluemap_backbone", "ALIKED_LIGHTGLUE"),
+            gluemap_checkpoint_licenses=ctx.params.get("stage2_gluemap_checkpoint_licenses") or {},
+        ).validate()
+        result = run_hybrid_stack(ctx.job_dir, ctx.params["stage2_run_id"], config,
+                                  _stage2_scale_record(ctx.params))
+    else:
+        from stage2.classical_stack import ClassicalStackConfig, run_classical_stack
+
+        config = ClassicalStackConfig(
+            base_triangles=int(ctx.params.get("stage2_base_triangles", 80_000)),
+            target_triangles=int(ctx.params.get("stage2_target_triangles", 120_000)),
+            evidence_per_view=int(ctx.params.get("stage2_evidence_per_view", 12_000)),
+            sdf_resolution=int(ctx.params.get("stage2_sdf_resolution", 256)),
+            evaluation_max_size=int(ctx.params.get("stage2_evaluation_max_size", 512)),
+            temporal_restore=bool(ctx.params.get("stage2_temporal_restore", False)),
+        ).validate()
+        result = run_classical_stack(
+            ctx.job_dir, ctx.params["stage2_run_id"], config,
+            _stage2_scale_record(ctx.params),
+            code_paths=ctx.params.get("stage2_code_paths"))
+    summary = result["summary"]
+    return {"outputs": [f"stage2/runs/{ctx.params['stage2_run_id']}/summary.json"],
+            "run_id": result["run_id"], "steps": result["steps"],
+            "candidate_id": summary["candidate_id"], "geometry": summary["geometry"],
+            "exports": summary["exports"], "held_out_views": summary["held_out_views"]}
+
 # Masks are warn-only per spec (section 5 GenerateMasks): a failure must not kill the job.
 NONFATAL = {"GenerateMasks", "GenerateTextureAtlas", "GeneratePreviewGLB", "RenderTurntable"}
 
@@ -2015,7 +2340,11 @@ def run_job(job_dir, params: dict, checkpoint=None) -> dict:
     dirty = False  # once any stage re-runs, downstream caches are stale
     t_job = time.time()
 
-    for name, fn in STAGES:
+    # hybrid_fast_hq deliberately omits the parent PatchMatch/Poisson/export
+    # chain: Stage 2 owns the final conforming surface and exports.
+    active_stages = active_stage_graph(ctx.params)
+
+    for name, fn in active_stages:
         if name == "ExtractVideoFrames" and ctx.input_type != "video":
             ctx.stage_status[name] = "skipped"
             continue
@@ -2028,12 +2357,18 @@ def run_job(job_dir, params: dict, checkpoint=None) -> dict:
             if all((ctx.job_dir / o).exists() for o in man.get("outputs", [])):
                 ctx.stage_status[name] = "cached"
                 ctx.metrics[name] = man.get("metrics", {})
+                # A resume is not a new zero-cost benchmark.  Preserve the
+                # original stage duration so regenerated reports retain honest
+                # video-to-model timing from the producing run.
+                ctx.timings[name] = float(man.get("duration_s", 0.0))
                 if name == "ValidateInput":
                     ctx.input_type = ctx.metrics[name].get("input_type")
                     v = json.loads((ctx.job_dir / "metadata" / "validation.json").read_text())
                     ctx.video_path = Path(v["video"]) if v.get("video") else None
                 if name == "GenerateTextures":
                     ctx.texture_mode = ctx.metrics[name].get("mode")
+                if name == "SelectBestFrames":
+                    _bootstrap_stage2(ctx)
                 done_pct += PROGRESS.get(name, 0)
                 print(f"[{done_pct:5.1f}%] {name}: cached, skipping")
                 continue
@@ -2080,6 +2415,8 @@ def run_job(job_dir, params: dict, checkpoint=None) -> dict:
         ctx.metrics[name] = {k: v for k, v in result.items() if k != "outputs"}
         jwrite(mpath, {"stage": name, "status": "succeeded", "outputs": result.get("outputs", []),
                        "metrics": ctx.metrics[name], "duration_s": ctx.timings[name]})
+        if name == "SelectBestFrames":
+            _bootstrap_stage2(ctx)
         if checkpoint:
             try:
                 checkpoint()
@@ -2109,7 +2446,7 @@ if __name__ == "__main__":
                     help="smooth: heavy Taubin + no detail transfer (leather/plastic); "
                          "detailed/auto: current behavior")
     ap.add_argument("--target-size-mm", type=float, default=100.0,
-                    help="STL print normalization: longest dimension in mm")
+                    help="deprecated: physical scale now requires Stage 2 picked points")
     ap.add_argument("--dense-profile", default=DEFAULT_DENSE_PROFILE,
                     choices=list(DENSE_PROFILES),
                     help="Phase 2 dense reconstruction experiment profile")
@@ -2119,7 +2456,28 @@ if __name__ == "__main__":
                     help="Phase 2 flat-base cap experiment")
     ap.add_argument("--coverage-selection", default="off", choices=sorted(COVERAGE_SELECTION_MODES),
                     help="Phase 2 coverage-aware selection experiment")
+    ap.add_argument("--stage2-lossless-frames", action="store_true",
+                    help="opt-in Stage 2 geometry path: decode video candidates as PNG")
+    ap.add_argument("--stage2-run-id", default="", help="bootstrap an isolated Stage 2 run")
+    ap.add_argument("--stage2-profile", default="baseline")
+    ap.add_argument("--stage2-execute", action="store_true",
+                    help="run the wired classical Stage 2 candidate DAG")
+    ap.add_argument("--stage2-native-max", default="2400",
+                    help="native dense-workspace limit in pixels, or 'native'")
+    ap.add_argument("--stage2-base-triangles", type=int, default=80_000)
+    ap.add_argument("--stage2-target-triangles", type=int, default=120_000)
+    ap.add_argument("--stage2-evidence-per-view", type=int, default=12_000)
+    ap.add_argument("--stage2-sdf-resolution", type=int, default=256)
+    ap.add_argument("--stage2-evaluation-max-size", type=int, default=512)
+    ap.add_argument("--stage2-known-distance-mm", type=float)
+    ap.add_argument("--stage2-scale-point-a", help="picked mesh point x,y,z")
+    ap.add_argument("--stage2-scale-point-b", help="picked mesh point x,y,z")
+    ap.add_argument("--stage2-scale-uncertainty-mm", type=float)
     a = ap.parse_args()
+    if a.stage2_execute and not a.stage2_run_id:
+        a.stage2_run_id = "stage2-core"
+    if a.stage2_native_max != "native":
+        a.stage2_native_max = int(a.stage2_native_max)
     jd = Path(a.job_dir)
     (jd / "raw").mkdir(parents=True, exist_ok=True)
     src = Path(a.input)
@@ -2128,4 +2486,16 @@ if __name__ == "__main__":
                  "dense_profile": a.dense_profile,
                  "sam2_carve_profile": a.sam2_carve_profile,
                  "base_cap": a.base_cap,
-                 "coverage_selection": a.coverage_selection})
+                 "coverage_selection": a.coverage_selection,
+                 "stage2_lossless_frames": a.stage2_lossless_frames,
+                 "stage2_run_id": a.stage2_run_id, "stage2_profile": a.stage2_profile,
+                 "stage2_execute": a.stage2_execute, "stage2_native_max": a.stage2_native_max,
+                 "stage2_base_triangles": a.stage2_base_triangles,
+                 "stage2_target_triangles": a.stage2_target_triangles,
+                 "stage2_evidence_per_view": a.stage2_evidence_per_view,
+                 "stage2_sdf_resolution": a.stage2_sdf_resolution,
+                 "stage2_evaluation_max_size": a.stage2_evaluation_max_size,
+                 "stage2_known_distance_mm": a.stage2_known_distance_mm,
+                 "stage2_scale_point_a": a.stage2_scale_point_a,
+                 "stage2_scale_point_b": a.stage2_scale_point_b,
+                 "stage2_scale_uncertainty_mm": a.stage2_scale_uncertainty_mm})

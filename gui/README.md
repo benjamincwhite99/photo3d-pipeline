@@ -3,7 +3,8 @@
 A local control panel for `reconstruction_pipeline.py`: drag in a video/photos,
 pick tier + surface mode, watch live logs and a progress bar, get the score
 and turntable render when it's done. Never touches the algorithm — it just
-shells out to the exact same CLI documented in `WORKER-SETUP.md`, always
+shells out to the exact same CLI documented in
+[`WORKER-SETUP.md`](../docs/operations/WORKER-SETUP.md), always
 against this repo's own current copy of the file (see below), so algorithm
 changes you make here take effect on the next run automatically.
 

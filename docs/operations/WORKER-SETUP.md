@@ -1,5 +1,9 @@
 # Worker Setup — RTX 5070 Ti box
 
+> This document covers the original COLMAP/OpenMVS worker bootstrap. Stage 2's
+> additional DA3, CUDA OpenCV 4.13, and CUMVS paths are recorded in
+> [`STAGE2-RUNBOOK.md`](../../colmap-trellis/docs/stage2/STAGE2-RUNBOOK.md).
+
 Bootstrap for running the pipeline locally on the 5070 Ti PC (the spec's original
 §14 target). No Modal involved: `reconstruction_pipeline.py` runs directly and
 writes the same §12 job layout to a local folder.

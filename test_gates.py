@@ -129,7 +129,7 @@ def test_reference_scores():
         assert got == expected, f"{job_id}: scored {got}, shipped {expected}"
 
 
-def test_score_v2_sees_mesh_and_texture_quality():
+def test_score_v3_sees_mesh_and_texture_quality():
     job = Path(tempfile.mkdtemp(prefix="score_v2_"))
     try:
         ctx = Ctx(job, {"tier": "preview"})
@@ -161,7 +161,7 @@ def test_score_v2_sees_mesh_and_texture_quality():
             },
         }
         report = generate_quality_report(ctx, "complete", None)
-        assert report["score_version"] == 2
+        assert report["score_version"] == 3
         assert report["score_v1"] == 100, report
         assert report["score"] < report["score_v1"], report
         assert report["dimensions"]["geometry"] < 1.0, report["dimensions"]
@@ -401,12 +401,15 @@ def test_stl_normalization():
                {"plane": [*n, -1.23], "inlier_frac": 0.5})
         stats = _print_transform(ctx, m)
         assert stats["orientation"] == "support-plane"
-        assert abs(max(m.extents) - 100.0) < 1e-6, m.extents
+        assert stats["output_frame"] == "OUTPUT_NORMALIZED"
+        assert stats["units"] == "normalized"
+        assert stats["physical_scale_known"] is False
+        assert abs(max(m.extents) - 1.0) < 1e-6, m.extents
         assert abs(m.bounds[0][2]) < 1e-6, "base must rest at z=0"
         lo, hi = m.bounds  # centered in XY
         assert abs(lo[0] + hi[0]) < 1e-6 and abs(lo[1] + hi[1]) < 1e-6
         # Rotation undone: extents are the box's own proportions again.
-        assert np.allclose(sorted(m.extents), [25, 50, 100], atol=1e-4), m.extents
+        assert np.allclose(sorted(m.extents), [0.25, 0.5, 1.0], atol=1e-4), m.extents
         assert m.is_watertight
 
         # No plane recorded -> orientation preserved, scale/base still applied.
@@ -415,7 +418,7 @@ def test_stl_normalization():
         stats2 = _print_transform(ctx2, m2)
         shutil.rmtree(ctx2.job_dir, ignore_errors=True)
         assert stats2["orientation"] == "as-scanned"
-        assert abs(max(m2.extents) - 100.0) < 1e-6
+        assert abs(max(m2.extents) - 1.0) < 1e-6
     finally:
         shutil.rmtree(job, ignore_errors=True)
 
@@ -426,18 +429,21 @@ def test_stl_repair_ladder():
     try:
         ctx = Ctx(job, {"tier": "preview"})
         # Export mesh with a hole punched in it: the gate must seal, normalize,
-        # and pass printability.
+        # and report that physical checks are disabled without known scale.
         m = trimesh.creation.icosphere(subdivisions=3)
         m.update_faces(~np.isin(np.arange(len(m.faces)), [0, 1, 2]))
         assert not m.is_watertight
         m.export(ctx.d("mesh") / "export.ply")
         exports = ctx.d("exports")
         sealed, report = _export_stl(ctx, exports)
-        assert sealed is not None and (exports / "model.stl").exists(), report
+        assert sealed is not None and (exports / "model_normalized.stl").exists(), report
         assert report["watertight"] and report["winding_consistent"], report
         assert report["components"] == 1
         assert report["self_intersecting"] is False, report
-        assert abs(max(sealed.extents) - 100.0) < 1e-6
+        assert report["stl_file"] == "model_normalized.stl"
+        assert report["physical_scale_known"] is False
+        assert "minimum_wall_mm" in report["disabled_physical_checks"]
+        assert abs(max(sealed.extents) - 1.0) < 1e-6
     finally:
         shutil.rmtree(job, ignore_errors=True)
 

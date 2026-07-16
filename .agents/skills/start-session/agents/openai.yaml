@@ -1,0 +1,4 @@
+interface:
+  display_name: "Start Session"
+  short_description: "Resume work from verified repository state"
+  default_prompt: "Use $start-session to audit this workspace and produce a safe resume plan."

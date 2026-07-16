@@ -9,7 +9,7 @@ artifact layout are identical, so it also runs locally (see README).
 Usage:
     modal run pipeline_modal.py --input ./test_video.mp4
     modal run pipeline_modal.py --input ./test_photos.zip --tier full
-    modal run pipeline_modal.py --input ./video.mp4 --tier print --target-size-mm 120
+    modal run pipeline_modal.py --input ./video.mp4 --tier print --stage2-run-id baseline-a
     modal run pipeline_modal.py --input ./photo_folder/
 """
 
@@ -51,7 +51,7 @@ OPENMVS_BUILD = (
     "  https://github.com/cdcseacave/openMVS.git /opt/openmvs && "
     f"git -C /opt/openmvs checkout {OPENMVS_COMMIT} && "
     "git -C /opt/openmvs submodule update --init --recursive && "
-    # We only need InterfaceCOLMAP + TextureMesh: drop the SFM lib (pulls
+    # We need InterfaceCOLMAP + TextureMesh + RefineMesh: drop the SFM lib (pulls
     # TinyEXIF/TinyNPY/PoseLib/Ceres) and the two apps that link it.
     "sed -i '/ADD_SUBDIRECTORY(SFM)/d' /opt/openmvs/libs/CMakeLists.txt && "
     "sed -i '/CreateStructure/d;/ExtractKeyframes/d' /opt/openmvs/apps/CMakeLists.txt && "
@@ -62,7 +62,8 @@ OPENMVS_BUILD = (
     "  -DVCG_ROOT=/opt/vcglib -DCGAL_DIR=/usr/local/lib/cmake/CGAL "
     "  -DOpenMVS_USE_CUDA=OFF -DOpenMVS_BUILD_VIEWER=OFF "
     "  -DOpenMVS_USE_PYTHON=OFF -DOpenMVS_ENABLE_TESTS=OFF && "
-    "cmake --build /opt/openmvs/build -j$(nproc)"
+    "cmake --build /opt/openmvs/build -j$(nproc) && "
+    "test -x /opt/openmvs/build/bin/RefineMesh"
     ') || touch /opt/OPENMVS_BUILD_FAILED"'
 )
 
@@ -89,12 +90,14 @@ image = (
         "trimesh==4.12.2", "scipy==1.17.1", "networkx==3.6.1", "open3d==0.18.0",
         "rembg==2.0.69", "onnxruntime==1.27.0", "pycolmap==4.1.0",
         "pymeshfix==0.18.1", "matplotlib==3.9.4",
+        "scikit-image==0.24.0",
     )
     # Bake the rembg isnet weights into the image (avoids a ~180MB download per container)
     .run_commands('python -c "from rembg import new_session; new_session(\'isnet-general-use\')"')
     .env({"PATH": "/opt/openmvs/build/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"})
     .add_local_python_source("reconstruction_pipeline")
     .add_local_python_source("render_glb")
+    .add_local_dir("colmap-trellis/stage2", remote_path="/root/stage2")
 )
 
 
@@ -123,7 +126,7 @@ def process_job(job_id: str, filename: str, data: bytes, params: dict) -> dict:
     # Return the deliverables (preview, exports, reports, metadata, logs) for local
     # download; heavy intermediates (frames/, dense/, mesh/) stay on the volume.
     files, total = {}, 0
-    for sub in ("preview", "exports", "reports", "metadata", "logs"):
+    for sub in ("preview", "exports", "reports", "metadata", "logs", "stage2"):
         d = job_dir / sub
         if not d.exists():
             continue
@@ -151,7 +154,15 @@ def _pack_folder(folder: Path) -> bytes:
 def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "auto",
          target_size_mm: float = 100.0, dense_profile: str = "fusion_strict",
          sam2_carve_profile: str = "off", base_cap: str = "off",
-         coverage_selection: str = "off"):
+         coverage_selection: str = "off", stage2_lossless_frames: bool = False,
+         stage2_run_id: str = "", stage2_profile: str = "baseline",
+         stage2_execute: bool = False, stage2_native_max: str = "2400",
+         stage2_base_triangles: int = 80_000, stage2_target_triangles: int = 120_000,
+         stage2_evidence_per_view: int = 12_000, stage2_sdf_resolution: int = 256,
+         stage2_evaluation_max_size: int = 512,
+         stage2_known_distance_mm: float | None = None,
+         stage2_scale_point_a: str = "", stage2_scale_point_b: str = "",
+         stage2_scale_uncertainty_mm: float | None = None):
     src = Path(input).expanduser()
     if not src.exists():
         raise SystemExit(f"Input not found: {src}")
@@ -166,6 +177,9 @@ def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "au
                          f"(use a video, a photo ZIP, or a photo folder)")
 
     job_id = job_id or uuid.uuid4().hex[:8]
+    if stage2_execute and not stage2_run_id:
+        stage2_run_id = "stage2-core"
+    native_limit = stage2_native_max if stage2_native_max == "native" else int(stage2_native_max)
     print(f"Job {job_id}: uploading {filename} ({len(data)/2**20:.1f} MB), tier={tier}")
     result = process_job.remote(job_id, filename, data,
                                 {"tier": tier, "surface": surface,
@@ -173,7 +187,21 @@ def main(input: str, tier: str = "preview", job_id: str = "", surface: str = "au
                                  "dense_profile": dense_profile,
                                  "sam2_carve_profile": sam2_carve_profile,
                                  "base_cap": base_cap,
-                                 "coverage_selection": coverage_selection})
+                                 "coverage_selection": coverage_selection,
+                                 "stage2_lossless_frames": stage2_lossless_frames,
+                                 "stage2_run_id": stage2_run_id,
+                                 "stage2_profile": stage2_profile,
+                                 "stage2_execute": stage2_execute,
+                                 "stage2_native_max": native_limit,
+                                 "stage2_base_triangles": stage2_base_triangles,
+                                 "stage2_target_triangles": stage2_target_triangles,
+                                 "stage2_evidence_per_view": stage2_evidence_per_view,
+                                 "stage2_sdf_resolution": stage2_sdf_resolution,
+                                 "stage2_evaluation_max_size": stage2_evaluation_max_size,
+                                 "stage2_known_distance_mm": stage2_known_distance_mm,
+                                 "stage2_scale_point_a": stage2_scale_point_a or None,
+                                 "stage2_scale_point_b": stage2_scale_point_b or None,
+                                 "stage2_scale_uncertainty_mm": stage2_scale_uncertainty_mm})
 
     out_dir = Path("outputs") / job_id
     for rel, blob in result["files"].items():
